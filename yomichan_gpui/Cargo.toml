@@ -1,0 +1,21 @@
+[package]
+name = "yomichan_gpui"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/aramrw/ycdrs"
+description = "Reusable pure-Rust GPUI components and extensible host shell for yomichan_rs (zero JS, zero WebView)"
+
+[dependencies]
+gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
+yomichan_ipc = { path = "../yomichan_ipc" }
+yomichan_rs = { path = "../../yomichan_rs", features = ["anki"] }
+yomichan_importer = { path = "../../importer", features = ["full"] }
+anyhow = "1"
+parking_lot = "0.12"
+rusqlite = { version = "0.33.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+toml = "0.8"
+tracing = "0.1"

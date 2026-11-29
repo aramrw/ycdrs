@@ -1,0 +1,39 @@
+//! Reusable pure-Rust GPUI UI components and extensible application shell for `yomichan_rs`.
+//!
+//! Built directly on `gpui-kit` (GPUI + GPUI Base + GPUI Component) with zero JavaScript
+//! and zero WebView dependencies.
+
+pub mod anki_view;
+pub mod dictionaries_view;
+pub mod drafts;
+pub mod extension;
+pub mod glossary;
+pub mod hover_text;
+pub mod html;
+pub mod lookup_view;
+pub mod search_view;
+pub mod service;
+pub mod settings_view;
+pub mod shell;
+pub mod toast;
+pub mod ui_config;
+
+pub use anki_view::{AnkiView, AnkiViewEvent};
+pub use dictionaries_view::{DictionariesView, DictionariesViewEvent};
+pub use drafts::{
+    DraftNote, PendingNotesDb, default_data_dir, default_db_path, default_drafts_path,
+    default_extensions_dir,
+};
+pub use extension::{
+    ExternalExtensionManifest, HostContext, YomichanPageExtension, load_external_manifests,
+};
+pub use hover_text::{HoverText, char_range_at};
+pub use lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
+pub use search_view::{SearchView, SearchViewEvent};
+pub use service::{
+    LookupOutcome, SharedYomichan, lookup_at_byte_offset, lookup_text, slice_from_byte_offset,
+    snap_byte_offset_to_word_start,
+};
+pub use settings_view::{SettingsView, SettingsViewEvent};
+pub use shell::AppShell;
+pub use ui_config::{SharedUiSettings, UiSettings, default_ui_settings_path};

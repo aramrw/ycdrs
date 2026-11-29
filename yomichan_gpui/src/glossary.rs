@@ -1,0 +1,203 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use gpui_kit::{
+    AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme, Icon, Sizable, collapsible::Collapsible, h_flex, text::TextView, v_flex,
+    },
+    div, px,
+};
+use yomichan_importer::structured_content::TermGlossaryContentGroup;
+
+use crate::html::{GlossaryNode, extract_yomitan_query_link, parse_glossary_blocks};
+
+/// Callback invoked when a Yomitan cross-reference link inside a definition is clicked.
+pub type OnGlossaryLinkClick = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked when a collapsible `<details>` block inside a definition is toggled.
+pub type OnToggleDetail = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
+
+/// Renders a single [`TermGlossaryContentGroup`] natively in GPUI without a WebView.
+///
+/// When `plain_text_mode` is `false`, `<details><summary>` disclosures are extracted and
+/// rendered with native `Collapsible` controls while remaining rich HTML is passed to
+/// `TextView::html` with selection and cross-reference links enabled.
+pub fn render_glossary_entry(
+    base_id: impl Into<String>,
+    group: &TermGlossaryContentGroup,
+    plain_text_mode: bool,
+    expanded_details: &HashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    cx: &App,
+) -> AnyElement {
+    let base_id = base_id.into();
+    let raw_html = group.as_html();
+    if !plain_text_mode && !raw_html.trim().is_empty() {
+        let blocks = parse_glossary_blocks(raw_html);
+        return render_nodes(
+            &base_id,
+            &blocks,
+            expanded_details,
+            on_link_click,
+            on_toggle_detail,
+            cx,
+        );
+    }
+
+    let plain = group.to_plain_text();
+    let fg = cx.theme().foreground;
+    div()
+        .text_sm()
+        .text_color(fg)
+        .child(SharedString::from(plain.to_string()))
+        .into_any_element()
+}
+
+fn render_nodes(
+    scope: &str,
+    nodes: &[GlossaryNode],
+    expanded_details: &HashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    cx: &App,
+) -> AnyElement {
+    if nodes.len() == 1 {
+        return render_node(
+            &format!("{scope}-0"),
+            &nodes[0],
+            expanded_details,
+            on_link_click,
+            on_toggle_detail,
+            cx,
+        );
+    }
+
+    let mut col = v_flex().w_full().gap_1();
+    for (idx, node) in nodes.iter().enumerate() {
+        col = col.child(render_node(
+            &format!("{scope}-{idx}"),
+            node,
+            expanded_details,
+            on_link_click.clone(),
+            on_toggle_detail.clone(),
+            cx,
+        ));
+    }
+    col.into_any_element()
+}
+
+fn render_node(
+    node_key: &str,
+    node: &GlossaryNode,
+    expanded_details: &HashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    cx: &App,
+) -> AnyElement {
+    match node {
+        GlossaryNode::Html(html) => {
+            let elem_id = ElementId::Name(node_key.to_string().into());
+            TextView::html(elem_id, SharedString::from(html.clone()))
+                .selectable(true)
+                .on_link_click(move |href, _ev, window, cx| {
+                    if let Some(query) = extract_yomitan_query_link(href.as_ref()) {
+                        on_link_click(query, window, cx);
+                    }
+                })
+                .into_any_element()
+        }
+        GlossaryNode::OrderedList(items) => {
+            let muted = cx.theme().muted_foreground;
+            let mut list = v_flex().w_full().gap_1();
+            for (idx, item_nodes) in items.iter().enumerate() {
+                let item_body = render_nodes(
+                    &format!("{node_key}-li-{idx}"),
+                    item_nodes,
+                    expanded_details,
+                    on_link_click.clone(),
+                    on_toggle_detail.clone(),
+                    cx,
+                );
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(SharedString::from(format!("{}.", idx + 1))),
+                        )
+                        .child(v_flex().flex_1().min_w(px(0.0)).child(item_body)),
+                );
+            }
+            list.into_any_element()
+        }
+        GlossaryNode::Details {
+            summary,
+            open_by_default,
+            children,
+        } => {
+            let is_open = *open_by_default ^ expanded_details.contains(node_key);
+            let toggle_key = node_key.to_string();
+            let toggle_cb = on_toggle_detail.clone();
+            let link_color = cx.theme().link;
+            let border = cx.theme().border;
+
+            let trigger = h_flex()
+                .id(ElementId::Name(format!("{node_key}-summary").into()))
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    toggle_cb(toggle_key.clone(), window, cx);
+                })
+                .child(
+                    Icon::new(if is_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall()
+                    .text_color(link_color),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(link_color)
+                        .child(SharedString::from(summary.clone())),
+                );
+
+            let content_body = render_nodes(
+                &format!("{node_key}-body"),
+                children,
+                expanded_details,
+                on_link_click,
+                on_toggle_detail,
+                cx,
+            );
+
+            Collapsible::new()
+                .open(is_open)
+                .child(trigger)
+                .content(
+                    v_flex()
+                        .w_full()
+                        .pl_3()
+                        .pt_1()
+                        .pb_1()
+                        .gap_1()
+                        .border_l_2()
+                        .border_color(border)
+                        .child(content_body),
+                )
+                .into_any_element()
+        }
+    }
+}

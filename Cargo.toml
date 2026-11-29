@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "yomichan_ipc",
+    "yomichan_gpui",
+    "yomichan_app",
+]
+resolver = "2"

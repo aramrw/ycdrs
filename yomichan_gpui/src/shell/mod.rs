@@ -1,0 +1,266 @@
+mod sidebar;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui_kit::{
+    AnyView, App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
+    Subscription, Window,
+    component::{ActiveTheme, h_flex, v_flex},
+    div, px,
+};
+
+use crate::anki_view::{AnkiView, AnkiViewEvent};
+use crate::dictionaries_view::{DictionariesView, DictionariesViewEvent};
+use crate::drafts::PendingNotesDb;
+use crate::extension::{HostContext, YomichanPageExtension};
+use crate::search_view::{SearchView, SearchViewEvent};
+use crate::service::SharedYomichan;
+use crate::settings_view::{SettingsView, SettingsViewEvent};
+use crate::ui_config::SharedUiSettings;
+
+use sidebar::render_sidebar;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivePage {
+    Search,
+    Dictionaries,
+    Anki,
+    Settings,
+    Extension(String),
+}
+
+struct RegisteredExtension {
+    id: &'static str,
+    title: &'static str,
+    view: AnyView,
+}
+
+/// Core 4-page desktop shell (`Search`, `Dictionaries`, `Anki`, `Settings`) with a
+/// sidebar slot for pluggable [`YomichanPageExtension`] modules.
+pub struct AppShell {
+    ycd: SharedYomichan,
+    drafts_db: PendingNotesDb,
+    ipc_addr: String,
+    active_page: ActivePage,
+    anki_connected: Option<bool>,
+    search_view: Entity<SearchView>,
+    dictionaries_view: Entity<DictionariesView>,
+    anki_view: Entity<AnkiView>,
+    settings_view: Entity<SettingsView>,
+    extensions: Vec<RegisteredExtension>,
+    extension_index: HashMap<String, usize>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl AppShell {
+    pub fn new(
+        ycd: SharedYomichan,
+        drafts_db: PendingNotesDb,
+        ui_settings: SharedUiSettings,
+        ipc_addr: String,
+        extensions: Vec<Box<dyn YomichanPageExtension>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_view = cx.new(|cx| {
+            SearchView::new(ycd.clone(), window, cx)
+                .with_drafts(drafts_db.clone(), cx)
+                .with_ui_settings(ui_settings.clone(), cx)
+        });
+        let dictionaries_view = cx.new(|cx| DictionariesView::new(ycd.clone(), window, cx));
+        let anki_view = cx.new(|cx| AnkiView::new(ycd.clone(), drafts_db.clone(), window, cx));
+        let settings_view = cx.new(|cx| {
+            SettingsView::new(ycd.clone(), ui_settings.clone(), ipc_addr.clone(), window, cx)
+        });
+
+        let dicts_sub = cx.subscribe(&dictionaries_view, |this, _, ev, cx| match ev {
+            DictionariesViewEvent::Changed => {
+                this.search_view.update(cx, |v, cx| {
+                    v.sync_metadata(cx);
+                    v.rerun_current_search(cx);
+                });
+                cx.notify();
+            }
+        });
+
+        let settings_sub =
+            cx.subscribe_in(&settings_view, window, |this, _, ev, window, cx| match ev {
+                SettingsViewEvent::Changed => {
+                    this.sync_all_views_for_profile(window, cx);
+                }
+            });
+
+        let search_sub =
+            cx.subscribe_in(&search_view, window, |this, _, ev, window, cx| match ev {
+                SearchViewEvent::DraftsChanged => {
+                    this.anki_view.update(cx, |v, cx| {
+                        v.reload_drafts();
+                        cx.notify();
+                    });
+                    cx.notify();
+                }
+                SearchViewEvent::ProfileChanged => {
+                    this.sync_all_views_for_profile(window, cx);
+                }
+            });
+
+        let anki_sub = cx.subscribe(&anki_view, |this, _, ev, cx| match ev {
+            AnkiViewEvent::DraftsChanged => {
+                this.search_view
+                    .update(cx, |v, cx| v.sync_drafts_and_recheck(cx));
+                cx.notify();
+            }
+            AnkiViewEvent::ConnectionChanged(connected) => {
+                this.anki_connected = Some(*connected);
+                cx.notify();
+            }
+        });
+
+        let shell_weak = cx.entity().downgrade();
+        let host_ctx = HostContext {
+            ycd: ycd.clone(),
+            drafts: drafts_db.clone(),
+            ipc_addr: ipc_addr.clone(),
+            open_search: Arc::new(move |query: String, window: &mut Window, cx: &mut App| {
+                let _ = shell_weak.update(cx, |shell, cx| {
+                    shell.open_search_query(query, window, cx);
+                });
+            }),
+        };
+
+        let mut registered = Vec::with_capacity(extensions.len());
+        let mut extension_index = HashMap::new();
+        for ext in extensions {
+            let id = ext.id();
+            let title = ext.title();
+            let view = ext.build(host_ctx.clone(), window, cx);
+            extension_index.insert(id.to_string(), registered.len());
+            registered.push(RegisteredExtension { id, title, view });
+        }
+
+        Self {
+            ycd,
+            drafts_db,
+            ipc_addr,
+            active_page: ActivePage::Search,
+            anki_connected: None,
+            search_view,
+            dictionaries_view,
+            anki_view,
+            settings_view,
+            extensions: registered,
+            extension_index,
+            _subscriptions: vec![dicts_sub, settings_sub, search_sub, anki_sub],
+        }
+    }
+
+    /// Switches to the Search page and executes `query` immediately.
+    pub fn open_search_query(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_page = ActivePage::Search;
+        self.search_view.update(cx, |v, cx| {
+            v.sync_metadata(cx);
+            v.search_immediately(query, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Reloads pending Anki drafts (e.g. after an IPC extension queues a card).
+    pub fn refresh_drafts(&mut self, cx: &mut Context<Self>) {
+        self.anki_view.update(cx, |v, cx| {
+            v.reload_drafts();
+            cx.notify();
+        });
+        self.search_view
+            .update(cx, |v, cx| v.sync_drafts_and_recheck(cx));
+        cx.notify();
+    }
+
+    fn sync_all_views_for_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_view.update(cx, |v, cx| {
+            v.sync_metadata(cx);
+            v.sync_drafts_and_recheck(cx);
+            v.rerun_current_search(cx);
+        });
+        self.dictionaries_view.update(cx, |v, cx| {
+            v.reload_from_db();
+            cx.notify();
+        });
+        self.anki_view
+            .update(cx, |v, cx| v.reload_for_profile(window, cx));
+        self.settings_view.update(cx, |v, cx| {
+            v.sync_from_options();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn select_page(&mut self, page: ActivePage, cx: &mut Context<Self>) {
+        if self.active_page == page {
+            return;
+        }
+        match &page {
+            ActivePage::Search => {
+                self.search_view.update(cx, |v, cx| v.sync_metadata(cx));
+            }
+            ActivePage::Dictionaries => {
+                self.dictionaries_view.update(cx, |v, cx| {
+                    v.reload_from_db();
+                    cx.notify();
+                });
+            }
+            ActivePage::Anki => {
+                self.anki_view.update(cx, |v, cx| {
+                    v.reload_drafts();
+                    cx.notify();
+                });
+            }
+            ActivePage::Settings => {
+                self.settings_view.update(cx, |v, cx| {
+                    v.sync_from_options();
+                    v.reload_manifests();
+                    cx.notify();
+                });
+            }
+            _ => {}
+        }
+        self.active_page = page;
+        cx.notify();
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = cx.theme().background;
+        let sidebar = render_sidebar(self, cx);
+
+        let page_view: gpui_kit::AnyElement = match &self.active_page {
+            ActivePage::Search => self.search_view.clone().into_any_element(),
+            ActivePage::Dictionaries => self.dictionaries_view.clone().into_any_element(),
+            ActivePage::Anki => self.anki_view.clone().into_any_element(),
+            ActivePage::Settings => self.settings_view.clone().into_any_element(),
+            ActivePage::Extension(id) => {
+                if let Some(&idx) = self.extension_index.get(id) {
+                    self.extensions[idx].view.clone().into_any_element()
+                } else {
+                    div().size_full().into_any_element()
+                }
+            }
+        };
+
+        h_flex().size_full().bg(bg).child(sidebar).child(
+            v_flex()
+                .flex_1()
+                .h_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(page_view),
+        )
+    }
+}

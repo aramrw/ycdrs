@@ -1,0 +1,22 @@
+[package]
+name = "yomichan_app"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/aramrw/ycdrs"
+description = "Lean core pure-Rust GPUI dictionary host with Anki drafts, dictionary management, and TCP IPC extension server"
+
+[[bin]]
+name = "yomichan-app"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
+yomichan_gpui = { path = "../yomichan_gpui" }
+yomichan_ipc = { path = "../yomichan_ipc" }
+yomichan_rs = { path = "../../yomichan_rs", features = ["anki"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
