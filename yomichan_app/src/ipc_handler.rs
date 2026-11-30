@@ -21,6 +21,7 @@ pub(crate) enum HostUiEvent {
     ShowPopup {
         outcome: LookupOutcome,
         sentence: Option<String>,
+        anchor: Option<PopupAnchor>,
     },
     HidePopup {
         force: bool,
@@ -86,33 +87,7 @@ pub(crate) fn handle_ipc_request(
             anchor,
         } => {
             let (start_byte, matched_text, matched_byte_len, outcome, search_query) =
-                match lookup_at_byte_offset(ycd, &text, byte_offset) {
-                    Ok(Some((start, outcome))) if !outcome.matched_text.is_empty() => (
-                        start,
-                        outcome.matched_text.clone(),
-                        outcome.matched_byte_len,
-                        outcome.clone(),
-                        outcome.matched_text,
-                    ),
-                    _ => {
-                        let snapped = snap_byte_offset_to_word_start(&text, byte_offset);
-                        let token = hovered_token_at(&text, snapped);
-                        let fallback_outcome = LookupOutcome {
-                            query: token.to_string(),
-                            matched_text: token.to_string(),
-                            matched_byte_len: token.len(),
-                            entries: Vec::new(),
-                            segments: Vec::new(),
-                        };
-                        (
-                            snapped,
-                            token.to_string(),
-                            token.len(),
-                            fallback_outcome,
-                            token.to_string(),
-                        )
-                    }
-                };
+                resolve_offset_lookup(ycd, &text, byte_offset);
 
             if !search_query.is_empty() {
                 let _ = ui_tx.send(HostUiEvent::HoverPopupOrSearch {
@@ -134,20 +109,40 @@ pub(crate) fn handle_ipc_request(
             text,
             byte_offset,
             sentence,
+            anchor,
         } => {
-            let res = match byte_offset {
-                Some(offset) => lookup_at_byte_offset(ycd, &text, offset)
-                    .map(|opt| opt.map(|(_, o)| o).unwrap_or_default()),
-                None => lookup_text(ycd, &text),
-            };
-            match res {
-                Ok(outcome) => {
-                    let _ = ui_tx.send(HostUiEvent::ShowPopup { outcome, sentence });
-                    IpcResponse::Ok
-                }
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
-                },
+            let (start_byte, matched_text, matched_byte_len, outcome, effective_sentence) =
+                match byte_offset {
+                    Some(offset) => {
+                        let (start, matched, len, outcome, _) =
+                            resolve_offset_lookup(ycd, &text, offset);
+                        (start, matched, len, outcome, sentence.or_else(|| Some(text)))
+                    }
+                    None => match lookup_text(ycd, &text) {
+                        Ok(outcome) => (
+                            0,
+                            outcome.matched_text.clone(),
+                            outcome.matched_byte_len,
+                            outcome,
+                            sentence,
+                        ),
+                        Err(err) => {
+                            return IpcResponse::Error {
+                                message: err.to_string(),
+                            };
+                        }
+                    },
+                };
+
+            let _ = ui_tx.send(HostUiEvent::ShowPopup {
+                outcome,
+                sentence: effective_sentence,
+                anchor,
+            });
+            IpcResponse::HoverMatch {
+                start_byte,
+                matched_text,
+                matched_byte_len,
             }
         }
         IpcRequest::HidePopup { force } => {
@@ -190,6 +185,40 @@ pub(crate) fn handle_ipc_request(
                     message: err.to_string(),
                 },
             }
+        }
+    }
+}
+
+fn resolve_offset_lookup(
+    ycd: &SharedYomichan,
+    text: &str,
+    byte_offset: usize,
+) -> (usize, String, usize, LookupOutcome, String) {
+    match lookup_at_byte_offset(ycd, text, byte_offset) {
+        Ok(Some((start, outcome))) if !outcome.matched_text.is_empty() => (
+            start,
+            outcome.matched_text.clone(),
+            outcome.matched_byte_len,
+            outcome.clone(),
+            outcome.matched_text,
+        ),
+        _ => {
+            let snapped = snap_byte_offset_to_word_start(text, byte_offset);
+            let token = hovered_token_at(text, snapped);
+            let fallback_outcome = LookupOutcome {
+                query: token.to_string(),
+                matched_text: token.to_string(),
+                matched_byte_len: token.len(),
+                entries: Vec::new(),
+                segments: Vec::new(),
+            };
+            (
+                snapped,
+                token.to_string(),
+                token.len(),
+                fallback_outcome,
+                token.to_string(),
+            )
         }
     }
 }

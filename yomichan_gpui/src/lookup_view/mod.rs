@@ -34,7 +34,7 @@ pub enum MineMode {
     AddDuplicateToAnki,
 }
 
-/// Events emitted by [`LookupResultsView`] to host views (`SearchView`, `MpvOverlayView`, etc.).
+/// Events emitted by [`LookupResultsView`] to host views (such as `SearchView` or popup views).
 #[derive(Clone, Debug)]
 pub enum LookupResultsEvent {
     /// User clicked a cross-reference link inside a definition (e.g. `?query=...`).

@@ -1,6 +1,7 @@
 mod sidebar;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -14,6 +15,7 @@ use crate::anki_view::{AnkiView, AnkiViewEvent};
 use crate::dictionaries_view::{DictionariesView, DictionariesViewEvent};
 use crate::drafts::PendingNotesDb;
 use crate::extension::{HostContext, YomichanPageExtension};
+use crate::popup_view::{PopupCallbacks, PopupController};
 use crate::search_view::{SearchView, SearchViewEvent};
 use crate::service::SharedYomichan;
 use crate::settings_view::{SettingsView, SettingsViewEvent};
@@ -56,11 +58,13 @@ pub struct AppShell {
 }
 
 impl AppShell {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ycd: SharedYomichan,
         drafts_db: PendingNotesDb,
         ui_settings: SharedUiSettings,
         ipc_addr: String,
+        popup: PopupController,
         extensions: Vec<Box<dyn YomichanPageExtension>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -123,15 +127,28 @@ impl AppShell {
         });
 
         let shell_weak = cx.entity().downgrade();
+        let shell_weak_drafts = shell_weak.clone();
+        let popup_callbacks = PopupCallbacks {
+            on_open_search: None,
+            on_drafts_changed: Some(Rc::new(move |cx| {
+                let _ = shell_weak_drafts.update(cx, |shell, cx| {
+                    shell.refresh_drafts(cx);
+                });
+            })),
+            on_mine_entry: None,
+        };
         let host_ctx = HostContext {
             ycd: ycd.clone(),
             drafts: drafts_db.clone(),
+            ui_settings: ui_settings.clone(),
             ipc_addr: ipc_addr.clone(),
             open_search: Arc::new(move |query: String, window: &mut Window, cx: &mut App| {
                 let _ = shell_weak.update(cx, |shell, cx| {
                     shell.open_search_query(query, window, cx);
                 });
             }),
+            popup,
+            popup_callbacks,
         };
 
         let mut registered = Vec::with_capacity(extensions.len());

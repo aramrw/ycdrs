@@ -19,17 +19,12 @@ pub struct UiSettings {
     /// manually from the Anki tab. When `false`, pushes directly to AnkiConnect.
     #[serde(default = "default_true")]
     pub queue_notes_by_default: bool,
-    /// When `true`, `yomichan-mpv` and external IPC hover lookups open a floating popup
-    /// above the subtitles even while the main `yomichan-app` window is open.
-    #[serde(default)]
-    pub popup_mode: bool,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
             queue_notes_by_default: true,
-            popup_mode: false,
         }
     }
 }
@@ -82,17 +77,6 @@ impl SharedUiSettings {
             tracing::warn!("Failed to persist ui_settings.toml: {err}");
         }
     }
-
-    pub fn popup_mode(&self) -> bool {
-        self.inner.read().popup_mode
-    }
-
-    pub fn set_popup_mode(&self, val: bool) {
-        self.inner.write().popup_mode = val;
-        if let Err(err) = self.save() {
-            tracing::warn!("Failed to persist ui_settings.toml: {err}");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -103,7 +87,6 @@ mod tests {
     fn defaults_to_queueing_notes_and_roundtrips_toml() {
         let defaults = UiSettings::default();
         assert!(defaults.queue_notes_by_default);
-        assert!(!defaults.popup_mode);
 
         let dir = std::env::temp_dir().join(format!(
             "yomichan_ui_cfg_test_{}",
@@ -114,13 +97,10 @@ mod tests {
 
         let store = SharedUiSettings::load_or_default(&path);
         assert!(store.queue_notes_by_default());
-        assert!(!store.popup_mode());
         store.set_queue_notes_by_default(false);
-        store.set_popup_mode(true);
 
         let reloaded = SharedUiSettings::load_or_default(&path);
         assert!(!reloaded.queue_notes_by_default());
-        assert!(reloaded.popup_mode());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

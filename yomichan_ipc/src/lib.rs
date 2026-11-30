@@ -1,6 +1,6 @@
 //! Cross-platform loopback TCP (`127.0.0.1`) newline-delimited JSON (NDJSON) IPC
-//! protocol for connecting external extensions (`yomichan_mpv`, `whisper-cli`, `subs2s_rs`,
-//! OCR tools, readers) to a running `yomichan-app` host.
+//! protocol for connecting external extensions (media players, OCR tools, readers, Anki add-ons)
+//! to a running `yomichan-app` host.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -44,20 +44,26 @@ fn default_true() -> bool {
     true
 }
 
-/// Screen-coordinate anchor of a hovered word and its subtitle bar, used to position
-/// floating dictionary/trim popups directly above or below the word.
+/// Screen-coordinate anchor of a target word and its surrounding line/region, used to position
+/// floating dictionary popups directly above or below the anchor without occluding it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PopupAnchor {
-    pub word_x: f32,
-    pub bar_top_y: f32,
-    pub bar_bottom_y: f32,
+    /// Horizontal screen coordinate (e.g. cursor X or center of the target word).
+    #[serde(alias = "word_x")]
+    pub x: f32,
+    /// Top Y edge of the region/line to avoid covering.
+    #[serde(alias = "bar_top_y")]
+    pub top_y: f32,
+    /// Bottom Y edge of the region/line to avoid covering.
+    #[serde(alias = "bar_bottom_y")]
+    pub bottom_y: f32,
 }
 
 /// Computes `(x, y)` top-left window origin in screen coordinates for a popup of size
 /// `(popup_w, popup_h)` on a display `(display_x, display_y, display_w, display_h)`.
 ///
-/// Opens centered over `word_x` and directly above the bar when space permits,
-/// flipping smoothly below the bar when placed near the top of the screen.
+/// Opens centered over `anchor.x` and directly above `anchor.top_y` when space permits,
+/// flipping smoothly below `anchor.bottom_y` when placed near the top of the screen.
 pub fn compute_popup_origin(
     anchor: Option<PopupAnchor>,
     popup_w: f32,
@@ -73,17 +79,17 @@ pub fn compute_popup_origin(
     if let Some(a) = anchor {
         let min_x = display_x + margin;
         let max_x = (display_x + display_w - popup_w - margin).max(min_x);
-        let x = (a.word_x - popup_w * 0.5).clamp(min_x, max_x);
+        let x = (a.x - popup_w * 0.5).clamp(min_x, max_x);
 
-        let space_above = a.bar_top_y - display_y;
-        let space_below = (display_y + display_h) - a.bar_bottom_y;
+        let space_above = a.top_y - display_y;
+        let space_below = (display_y + display_h) - a.bottom_y;
         let min_y = display_y + margin;
         let max_y = (display_y + display_h - popup_h - margin).max(min_y);
 
         let y = if space_above >= popup_h + gap || space_above >= space_below {
-            (a.bar_top_y - popup_h - gap).clamp(min_y, max_y)
+            (a.top_y - popup_h - gap).clamp(min_y, max_y)
         } else {
-            (a.bar_bottom_y + gap).clamp(min_y, max_y)
+            (a.bottom_y + gap).clamp(min_y, max_y)
         };
         (x, y)
     } else {
@@ -120,8 +126,12 @@ pub enum IpcRequest {
     },
     ShowPopup {
         text: String,
+        #[serde(default)]
         byte_offset: Option<usize>,
+        #[serde(default)]
         sentence: Option<String>,
+        #[serde(default)]
+        anchor: Option<PopupAnchor>,
     },
     HidePopup {
         #[serde(default = "default_true")]
@@ -296,13 +306,19 @@ impl IpcClient {
         text: impl Into<String>,
         byte_offset: Option<usize>,
         sentence: Option<String>,
-    ) -> anyhow::Result<()> {
+        anchor: Option<PopupAnchor>,
+    ) -> anyhow::Result<(usize, String, usize)> {
         match self.send(&IpcRequest::ShowPopup {
             text: text.into(),
             byte_offset,
             sentence,
+            anchor,
         })? {
-            IpcResponse::Ok => Ok(()),
+            IpcResponse::HoverMatch {
+                start_byte,
+                matched_text,
+                matched_byte_len,
+            } => Ok((start_byte, matched_text, matched_byte_len)),
             IpcResponse::Error { message } => anyhow::bail!(message),
             other => anyhow::bail!("unexpected show_popup response: {other:?}"),
         }
@@ -493,9 +509,12 @@ mod tests {
                 assert_eq!(draft.term, "食べる");
                 IpcResponse::DraftQueued { id: 42 }
             }
-            IpcRequest::OpenSearch { .. }
-            | IpcRequest::ShowPopup { .. }
-            | IpcRequest::HidePopup { .. } => IpcResponse::Ok,
+            IpcRequest::OpenSearch { .. } | IpcRequest::HidePopup { .. } => IpcResponse::Ok,
+            IpcRequest::ShowPopup { byte_offset, .. } => IpcResponse::HoverMatch {
+                start_byte: byte_offset.unwrap_or(0),
+                matched_text: "finden".to_string(),
+                matched_byte_len: 6,
+            },
             IpcRequest::Lookup { text, .. } => IpcResponse::LookupResult {
                 query: text,
                 matched_text: "schaffen".to_string(),
@@ -536,7 +555,7 @@ mod tests {
                 sentence: Some("ご飯を食べる".to_string()),
                 audio_path: None,
                 image_path: None,
-                tags: vec!["mpv".to_string()],
+                tags: vec!["ext".to_string()],
                 serialized_entry_json: None,
                 profile: None,
             })
@@ -554,13 +573,27 @@ mod tests {
                 false,
                 true,
                 Some(PopupAnchor {
-                    word_x: 500.0,
-                    bar_top_y: 800.0,
-                    bar_bottom_y: 900.0,
+                    x: 500.0,
+                    top_y: 800.0,
+                    bottom_y: 900.0,
                 }),
             )
             .expect("hover_search");
         assert_eq!((start, matched.as_str(), len), (4, "finden", 6));
+
+        let (p_start, p_matched, p_len) = client
+            .show_popup(
+                "wir finden ihn",
+                Some(4),
+                Some("wir finden ihn".to_string()),
+                Some(PopupAnchor {
+                    x: 500.0,
+                    top_y: 800.0,
+                    bottom_y: 900.0,
+                }),
+            )
+            .expect("show_popup");
+        assert_eq!((p_start, p_matched.as_str(), p_len), (4, "finden", 6));
 
         client.hide_popup_if_unpinned().expect("hide unpinned");
         client.hide_popup().expect("hide forced");
@@ -593,7 +626,7 @@ mod tests {
             "sentence": null,
             "audio_path": null,
             "image_path": null,
-            "tags": ["mpv"],
+            "tags": ["ext"],
             "serialized_entry_json": null
         });
         let legacy: DraftNotePayload =
@@ -617,13 +650,39 @@ mod tests {
     }
 
     #[test]
+    fn popup_anchor_accepts_canonical_and_legacy_field_names() {
+        let canonical: PopupAnchor = serde_json::from_value(json!({
+            "x": 100.0,
+            "top_y": 200.0,
+            "bottom_y": 240.0
+        }))
+        .expect("canonical anchor");
+        assert_eq!(
+            canonical,
+            PopupAnchor {
+                x: 100.0,
+                top_y: 200.0,
+                bottom_y: 240.0,
+            }
+        );
+
+        let legacy: PopupAnchor = serde_json::from_value(json!({
+            "word_x": 100.0,
+            "bar_top_y": 200.0,
+            "bar_bottom_y": 240.0
+        }))
+        .expect("legacy anchor");
+        assert_eq!(legacy, canonical);
+    }
+
+    #[test]
     fn computes_popup_origin_for_top_bottom_and_edges() {
         // Bottom bar: opens centered above the hovered word
         let (x, y) = compute_popup_origin(
             Some(PopupAnchor {
-                word_x: 900.0,
-                bar_top_y: 900.0,
-                bar_bottom_y: 1000.0,
+                x: 900.0,
+                top_y: 900.0,
+                bottom_y: 1000.0,
             }),
             680.0,
             380.0,
@@ -637,9 +696,9 @@ mod tests {
         // Top bar: flips below the bar
         let (x_top, y_top) = compute_popup_origin(
             Some(PopupAnchor {
-                word_x: 900.0,
-                bar_top_y: 40.0,
-                bar_bottom_y: 140.0,
+                x: 900.0,
+                top_y: 40.0,
+                bottom_y: 140.0,
             }),
             680.0,
             380.0,
@@ -653,9 +712,9 @@ mod tests {
         // Left/right edge clamping
         let (x_left, _) = compute_popup_origin(
             Some(PopupAnchor {
-                word_x: 50.0,
-                bar_top_y: 900.0,
-                bar_bottom_y: 1000.0,
+                x: 50.0,
+                top_y: 900.0,
+                bottom_y: 1000.0,
             }),
             680.0,
             380.0,
@@ -668,9 +727,9 @@ mod tests {
 
         let (x_right, _) = compute_popup_origin(
             Some(PopupAnchor {
-                word_x: 1900.0,
-                bar_top_y: 900.0,
-                bar_bottom_y: 1000.0,
+                x: 1900.0,
+                top_y: 900.0,
+                bottom_y: 1000.0,
             }),
             680.0,
             380.0,

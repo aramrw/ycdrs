@@ -1,9 +1,12 @@
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui_kit::{
-    AnyElement, AppContext as _, AsyncApp, Context, Entity, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Window,
+    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
+    SharedString, Size, StatefulInteractiveElement as _, Styled, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind, WindowOptions,
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
@@ -14,32 +17,60 @@ use gpui_kit::{
     },
     div, px,
 };
-use tokio::sync::mpsc as async_mpsc;
-use yomichan_gpui::{
-    LookupOutcome, LookupResultsEvent, LookupResultsView, MineMode, PendingNotesDb,
-    SharedUiSettings, SharedYomichan, lookup_text,
-};
+use yomichan_ipc::{PopupAnchor, compute_popup_origin};
+use yomichan_rs::TermDictionaryEntry;
 use yomichan_rs::anki::core::NoteBuildOptions;
 
-use crate::ipc_handler::HostUiEvent;
+use crate::drafts::PendingNotesDb;
+use crate::lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
+use crate::service::{LookupOutcome, SharedYomichan, lookup_text};
+use crate::ui_config::SharedUiSettings;
 
-pub(crate) struct ExternalPopupView {
+/// Default floating dictionary popup width in logical pixels.
+pub const DEFAULT_POPUP_WIDTH: f32 = 680.0;
+/// Default floating dictionary popup height in logical pixels.
+pub const DEFAULT_POPUP_HEIGHT: f32 = 380.0;
+
+/// Optional callback invoked when a user clicks an Anki mine button inside [`DictionaryPopupView`].
+pub type MineEntryInterceptor = Rc<
+    dyn Fn(usize, TermDictionaryEntry, Option<String>, MineMode, &mut Window, &mut App),
+>;
+
+/// Host integration hooks for [`DictionaryPopupView`] and [`PopupController`].
+#[derive(Clone, Default)]
+pub struct PopupCallbacks {
+    /// When set, renders an `"Open App"` button in the popup header and invokes this
+    /// callback with the currently displayed query.
+    pub on_open_search: Option<Rc<dyn Fn(String, &mut App)>>,
+    /// Invoked on the UI thread after a note is saved into [`PendingNotesDb`] from the popup.
+    pub on_drafts_changed: Option<Rc<dyn Fn(&mut App)>>,
+    /// Optional custom mining interceptor (e.g. to attach media clips or open a trim modal).
+    /// When `None`, the popup mines directly using [`SharedYomichan`], [`PendingNotesDb`],
+    /// and [`SharedUiSettings`].
+    pub on_mine_entry: Option<MineEntryInterceptor>,
+}
+
+/// Reusable floating GPUI dictionary popup window view.
+///
+/// Renders [`LookupResultsView`] with hover/click auto-pinning, recursive cross-reference lookups,
+/// Anki existing-card indicators, and configurable mining/open-app callbacks.
+pub struct DictionaryPopupView {
     ycd: SharedYomichan,
     drafts: PendingNotesDb,
     ui_settings: SharedUiSettings,
-    ui_tx: async_mpsc::UnboundedSender<HostUiEvent>,
+    callbacks: PopupCallbacks,
     results_view: Entity<LookupResultsView>,
-    pub(crate) pinned: bool,
+    pinned: bool,
     anki_check_gen: u64,
     _sub: gpui_kit::Subscription,
 }
 
-impl ExternalPopupView {
-    pub(crate) fn new(
+impl DictionaryPopupView {
+    pub fn new(
         ycd: SharedYomichan,
         drafts: PendingNotesDb,
         ui_settings: SharedUiSettings,
-        ui_tx: async_mpsc::UnboundedSender<HostUiEvent>,
+        callbacks: PopupCallbacks,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -49,7 +80,8 @@ impl ExternalPopupView {
             v.set_queue_notes_by_default(queue_default, cx);
             v
         });
-        let sub = cx.subscribe(&results_view, |this, _, ev, cx| match ev {
+
+        let sub = cx.subscribe_in(&results_view, window, |this, _, ev, window, cx| match ev {
             LookupResultsEvent::RecursiveLookup(query) => {
                 let ycd = this.ycd.clone();
                 let q = query.clone();
@@ -77,10 +109,22 @@ impl ExternalPopupView {
                 sentence,
                 mode,
             } => {
+                if let Some(interceptor) = this.callbacks.on_mine_entry.clone() {
+                    interceptor(
+                        *entry_idx,
+                        entry.clone(),
+                        sentence.clone(),
+                        *mode,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+
                 let ycd = this.ycd.clone();
                 let drafts = this.drafts.clone();
                 let profile = this.ycd.active_profile_name();
-                let ui_tx = this.ui_tx.clone();
+                let on_drafts_changed = this.callbacks.on_drafts_changed.clone();
                 let queue_default = this.ui_settings.queue_notes_by_default();
                 let entry = entry.clone();
                 let sentence = sentence.clone();
@@ -91,6 +135,7 @@ impl ExternalPopupView {
                     .first()
                     .map(|hw| hw.term.clone())
                     .unwrap_or_default();
+
                 cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
                     let mut cx = cx.clone();
                     async move {
@@ -165,9 +210,13 @@ impl ExternalPopupView {
                                 }
                             })
                             .await;
+
                         if drafted {
-                            let _ = ui_tx.send(HostUiEvent::RefreshDrafts);
+                            if let Some(cb) = on_drafts_changed {
+                                let _ = cx.update(|cx| cb(cx));
+                            }
                         }
+
                         let _ = this.update(&mut cx, |this, cx| {
                             let active_profile = this.ycd.active_profile_name();
                             let drafted_terms =
@@ -199,7 +248,7 @@ impl ExternalPopupView {
             ycd,
             drafts,
             ui_settings,
-            ui_tx,
+            callbacks,
             results_view,
             pinned: false,
             anki_check_gen: 0,
@@ -207,7 +256,7 @@ impl ExternalPopupView {
         }
     }
 
-    pub(crate) fn set_result(
+    pub fn set_result(
         &mut self,
         outcome: LookupOutcome,
         sentence: Option<String>,
@@ -217,11 +266,42 @@ impl ExternalPopupView {
         self.check_anki_for_outcome(&outcome, cx);
         let active_profile = self.ycd.active_profile_name();
         let drafted = self.drafts.drafted_terms_for_profile(&active_profile);
+        let queue_default = self.ui_settings.queue_notes_by_default();
         self.results_view.update(cx, |v, cx| {
+            v.set_queue_notes_by_default(queue_default, cx);
             v.set_root_result(outcome, sentence, cx);
             v.set_drafted_terms(drafted, cx);
         });
         cx.notify();
+    }
+
+    pub fn set_anki_status(&self, entry_idx: usize, status: String, cx: &mut App) {
+        self.results_view.update(cx, |v, cx| {
+            v.set_anki_status(entry_idx, status, cx);
+        });
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub fn current_query(&self, cx: &App) -> Option<String> {
+        self.results_view
+            .read(cx)
+            .current()
+            .and_then(|o| {
+                if !o.matched_text.is_empty() {
+                    Some(o.matched_text.clone())
+                } else if !o.query.is_empty() {
+                    Some(o.query.clone())
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn results_view(&self) -> &Entity<LookupResultsView> {
+        &self.results_view
     }
 
     fn check_anki_for_outcome(&mut self, outcome: &LookupOutcome, cx: &mut Context<Self>) {
@@ -271,19 +351,7 @@ impl ExternalPopupView {
     fn render_header(&self, cx: &Context<Self>) -> AnyElement {
         let fg = cx.theme().foreground;
         let active_profile = self.ycd.active_profile_name();
-        let open_query = self
-            .results_view
-            .read(cx)
-            .current()
-            .map(|o| {
-                if !o.matched_text.is_empty() {
-                    o.matched_text.clone()
-                } else {
-                    o.query.clone()
-                }
-            })
-            .unwrap_or_default();
-        let ui_tx = self.ui_tx.clone();
+        let open_query = self.current_query(cx).unwrap_or_default();
 
         let mut header_left = h_flex()
             .items_center()
@@ -305,42 +373,39 @@ impl ExternalPopupView {
             header_left = header_left.child(Tag::secondary().small().child("Pinned"));
         }
 
+        let mut actions = h_flex().items_center().gap_1();
+        if let Some(on_open_search) = self.callbacks.on_open_search.clone() {
+            actions = actions.child(
+                Button::new("ext-popup-open-app")
+                    .outline()
+                    .xsmall()
+                    .icon(Icon::new(IconName::ExternalLink))
+                    .label("Open App")
+                    .on_click(move |_, _, cx| {
+                        on_open_search(open_query.clone(), cx);
+                    }),
+            );
+        }
+        actions = actions.child(
+            Button::new("ext-popup-close")
+                .xsmall()
+                .ghost()
+                .label("✕")
+                .on_click(|_, window, _| window.remove_window()),
+        );
+
         h_flex()
             .w_full()
             .items_center()
             .justify_between()
             .gap_2()
             .child(header_left)
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("ext-popup-open-app")
-                            .outline()
-                            .xsmall()
-                            .icon(Icon::new(IconName::ExternalLink))
-                            .label("Open App")
-                            .on_click(move |_, _, _| {
-                                let _ = ui_tx.send(HostUiEvent::OpenSearch {
-                                    query: open_query.clone(),
-                                    focus: true,
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new("ext-popup-close")
-                            .xsmall()
-                            .ghost()
-                            .label("✕")
-                            .on_click(|_, window, _| window.remove_window()),
-                    ),
-            )
+            .child(actions)
             .into_any_element()
     }
 }
 
-impl Render for ExternalPopupView {
+impl Render for DictionaryPopupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let border = cx.theme().border;
@@ -380,5 +445,178 @@ impl Render for ExternalPopupView {
                     .overflow_hidden()
                     .child(self.results_view.clone()),
             )
+    }
+}
+
+/// Computes GPUI window bounds for a floating popup of `(popup_w, popup_h)` anchored to
+/// `anchor` on the matching display (falling back to the primary display).
+pub fn popup_bounds_for_anchor(
+    anchor: Option<PopupAnchor>,
+    popup_w: f32,
+    popup_h: f32,
+    cx: &App,
+) -> Bounds<Pixels> {
+    let display = anchor
+        .and_then(|a| {
+            cx.displays().into_iter().find(|d| {
+                let b = d.bounds();
+                let dx = f32::from(b.origin.x);
+                let dy = f32::from(b.origin.y);
+                let dw = f32::from(b.size.width);
+                let dh = f32::from(b.size.height);
+                a.x >= dx && a.x <= dx + dw && a.top_y >= dy && a.top_y <= dy + dh
+            })
+        })
+        .or_else(|| cx.primary_display());
+
+    match display {
+        Some(display) => {
+            let b = display.bounds();
+            let (x, y) = compute_popup_origin(
+                anchor,
+                popup_w,
+                popup_h,
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            );
+            Bounds {
+                origin: Point::new(px(x), px(y)),
+                size: Size::new(px(popup_w), px(popup_h)),
+            }
+        }
+        None => Bounds::centered(None, gpui_kit::size(px(popup_w), px(popup_h)), cx),
+    }
+}
+
+/// Shared handle managing the lifecycle and positioning of a single floating
+/// [`DictionaryPopupView`] window.
+#[derive(Clone, Default)]
+pub struct PopupController {
+    slot: Rc<RefCell<Option<(AnyWindowHandle, Entity<DictionaryPopupView>)>>>,
+}
+
+impl PopupController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.slot.borrow().is_some()
+    }
+
+    pub fn on_window_closed(&self, closed_id: WindowId) {
+        if let Ok(mut guard) = self.slot.try_borrow_mut() {
+            if guard.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
+                *guard = None;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_or_update(
+        &self,
+        ycd: &SharedYomichan,
+        drafts: &PendingNotesDb,
+        ui_settings: &SharedUiSettings,
+        callbacks: &PopupCallbacks,
+        outcome: LookupOutcome,
+        sentence: Option<String>,
+        anchor: Option<PopupAnchor>,
+        cx: &mut App,
+    ) {
+        let bounds =
+            popup_bounds_for_anchor(anchor, DEFAULT_POPUP_WIDTH, DEFAULT_POPUP_HEIGHT, cx);
+        let existing = self.slot.borrow().clone();
+        if let Some((handle, view)) = existing {
+            let mut needs_reposition = false;
+            let o = outcome.clone();
+            let s = sentence.clone();
+            let updated = handle.update(cx, |_, window, cx| {
+                if anchor.is_some() {
+                    let cur = window.window_bounds().get_bounds().origin;
+                    let dx = (f32::from(cur.x) - f32::from(bounds.origin.x)).abs();
+                    let dy = (f32::from(cur.y) - f32::from(bounds.origin.y)).abs();
+                    if dx > 48.0 || dy > 48.0 {
+                        needs_reposition = true;
+                    }
+                }
+                if !needs_reposition {
+                    view.update(cx, |v, cx| v.set_result(o, s, cx));
+                    window.refresh();
+                }
+            });
+            if updated.is_ok() && !needs_reposition {
+                return;
+            }
+            let prev = self.slot.borrow_mut().take();
+            if let Some((prev_handle, _)) = prev {
+                let _ = prev_handle.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+
+        let opts = WindowOptions {
+            kind: WindowKind::PopUp,
+            focus: false,
+            show: true,
+            window_background: WindowBackgroundAppearance::Opaque,
+            titlebar: None,
+            is_movable: true,
+            is_resizable: true,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+
+        let ycd_p = ycd.clone();
+        let drafts_p = drafts.clone();
+        let ui_p = ui_settings.clone();
+        let callbacks_p = callbacks.clone();
+        if let Ok((handle, view)) = gpui_kit::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| {
+                let mut v =
+                    DictionaryPopupView::new(ycd_p, drafts_p, ui_p, callbacks_p, window, cx);
+                v.set_result(outcome, sentence, cx);
+                v
+            })
+        }) {
+            *self.slot.borrow_mut() = Some((handle, view));
+        }
+    }
+
+    pub fn hide(&self, force: bool, cx: &mut App) {
+        if !force {
+            let is_pinned = self
+                .slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, view)| view.read(cx).is_pinned());
+            if is_pinned {
+                return;
+            }
+        }
+        let popup = self.slot.borrow_mut().take();
+        if let Some((handle, _)) = popup {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    pub fn set_anki_status(&self, entry_idx: usize, status: String, cx: &mut App) {
+        let existing = self.slot.borrow().clone();
+        if let Some((handle, view)) = existing {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| v.set_anki_status(entry_idx, status, cx));
+                window.refresh();
+            });
+        }
+    }
+
+    pub fn current_query(&self, cx: &App) -> Option<String> {
+        self.slot
+            .borrow()
+            .as_ref()
+            .and_then(|(_, view)| view.read(cx).current_query(cx))
     }
 }

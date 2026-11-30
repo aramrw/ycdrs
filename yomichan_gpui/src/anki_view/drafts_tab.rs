@@ -34,7 +34,7 @@ pub fn render_drafts_tab(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyElem
                 .text_sm()
                 .text_color(muted)
                 .child(SharedString::from(format!(
-                    "No queued drafts for profile '{}'. Mined cards from Search or mpv appear here.",
+                    "No queued drafts for profile '{}'. Mined cards from Search or connected extensions appear here.",
                     view.active_profile
                 ))),
         );

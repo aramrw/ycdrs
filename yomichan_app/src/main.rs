@@ -1,5 +1,4 @@
 mod ipc_handler;
-mod popup_view;
 
 use std::cell::RefCell;
 use std::fs;
@@ -9,21 +8,19 @@ use std::sync::Arc;
 
 use clap::Parser;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, Pixels, Point, Size,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, WindowBounds, WindowOptions,
     component::{Theme, ThemeMode},
     px,
 };
 use tokio::sync::mpsc as async_mpsc;
 use tracing_subscriber::EnvFilter;
 use yomichan_gpui::{
-    AppShell, LookupOutcome, PendingNotesDb, SharedUiSettings, SharedYomichan, default_db_path,
-    default_drafts_path, default_extensions_dir, default_ui_settings_path,
+    AppShell, PendingNotesDb, PopupCallbacks, PopupController, SharedUiSettings, SharedYomichan,
+    default_db_path, default_drafts_path, default_extensions_dir, default_ui_settings_path,
 };
-use yomichan_ipc::{IpcServer, PopupAnchor, compute_popup_origin, default_ipc_addr};
+use yomichan_ipc::{IpcServer, default_ipc_addr};
 
 use ipc_handler::{HostUiEvent, handle_ipc_request};
-use popup_view::ExternalPopupView;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -50,14 +47,15 @@ struct Cli {
 }
 
 type MainWindowSlot = Rc<RefCell<Option<(AnyWindowHandle, Entity<AppShell>)>>>;
-type PopupWindowSlot = Rc<RefCell<Option<(AnyWindowHandle, Entity<ExternalPopupView>)>>>;
 
+#[allow(clippy::too_many_arguments)]
 fn open_or_focus_main_window(
     slot: &MainWindowSlot,
     ycd: &SharedYomichan,
     drafts: &PendingNotesDb,
     ui_settings: &SharedUiSettings,
     ipc_addr: &str,
+    popup: &PopupController,
     activate: bool,
     cx: &mut gpui_kit::App,
 ) -> Option<(AnyWindowHandle, Entity<AppShell>)> {
@@ -79,6 +77,7 @@ fn open_or_focus_main_window(
     let drafts_shell = drafts.clone();
     let ui_settings_shell = ui_settings.clone();
     let ipc_addr_shell = ipc_addr.to_string();
+    let popup_shell = popup.clone();
 
     if let Ok((handle, entity)) = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
@@ -87,6 +86,7 @@ fn open_or_focus_main_window(
                 drafts_shell,
                 ui_settings_shell,
                 ipc_addr_shell,
+                popup_shell,
                 Vec::new(),
                 window,
                 cx,
@@ -97,113 +97,6 @@ fn open_or_focus_main_window(
         Some((handle, entity))
     } else {
         None
-    }
-}
-
-fn popup_bounds_for_anchor(
-    anchor: Option<PopupAnchor>,
-    popup_w: f32,
-    popup_h: f32,
-    cx: &App,
-) -> Bounds<Pixels> {
-    let display = anchor
-        .and_then(|a| {
-            cx.displays().into_iter().find(|d| {
-                let b = d.bounds();
-                let dx = f32::from(b.origin.x);
-                let dy = f32::from(b.origin.y);
-                let dw = f32::from(b.size.width);
-                let dh = f32::from(b.size.height);
-                a.word_x >= dx && a.word_x <= dx + dw && a.bar_top_y >= dy && a.bar_top_y <= dy + dh
-            })
-        })
-        .or_else(|| cx.primary_display());
-
-    match display {
-        Some(display) => {
-            let b = display.bounds();
-            let (x, y) = compute_popup_origin(
-                anchor,
-                popup_w,
-                popup_h,
-                f32::from(b.origin.x),
-                f32::from(b.origin.y),
-                f32::from(b.size.width),
-                f32::from(b.size.height),
-            );
-            Bounds {
-                origin: Point::new(px(x), px(y)),
-                size: Size::new(px(popup_w), px(popup_h)),
-            }
-        }
-        None => Bounds::centered(None, gpui_kit::size(px(popup_w), px(popup_h)), cx),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn show_or_update_popup(
-    popup_slot: &PopupWindowSlot,
-    ycd: &SharedYomichan,
-    drafts: &PendingNotesDb,
-    ui_settings: &SharedUiSettings,
-    ui_tx: &async_mpsc::UnboundedSender<HostUiEvent>,
-    outcome: LookupOutcome,
-    sentence: Option<String>,
-    anchor: Option<PopupAnchor>,
-    cx: &mut App,
-) {
-    let bounds = popup_bounds_for_anchor(anchor, 680.0, 380.0, cx);
-    let existing = popup_slot.borrow().clone();
-    if let Some((handle, view)) = existing {
-        let mut needs_reposition = false;
-        let o = outcome.clone();
-        let s = sentence.clone();
-        let updated = handle.update(cx, |_, window, cx| {
-            if anchor.is_some() {
-                let cur = window.window_bounds().get_bounds().origin;
-                let dx = (f32::from(cur.x) - f32::from(bounds.origin.x)).abs();
-                let dy = (f32::from(cur.y) - f32::from(bounds.origin.y)).abs();
-                if dx > 48.0 || dy > 48.0 {
-                    needs_reposition = true;
-                }
-            }
-            if !needs_reposition {
-                view.update(cx, |v, cx| v.set_result(o, s, cx));
-                window.refresh();
-            }
-        });
-        if updated.is_ok() && !needs_reposition {
-            return;
-        }
-        let prev = popup_slot.borrow_mut().take();
-        if let Some((prev_handle, _)) = prev {
-            let _ = prev_handle.update(cx, |_, window, _| window.remove_window());
-        }
-    }
-
-    let opts = WindowOptions {
-        kind: WindowKind::PopUp,
-        focus: false,
-        show: true,
-        window_background: WindowBackgroundAppearance::Opaque,
-        titlebar: None,
-        is_movable: true,
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        ..Default::default()
-    };
-
-    let ycd_p = ycd.clone();
-    let drafts_p = drafts.clone();
-    let ui_p = ui_settings.clone();
-    let tx_p = ui_tx.clone();
-    if let Ok((handle, view)) = gpui_kit::open_window(opts, cx, move |window, cx| {
-        cx.new(|cx| {
-            let mut v = ExternalPopupView::new(ycd_p, drafts_p, ui_p, tx_p, window, cx);
-            v.set_result(outcome, sentence, cx);
-            v
-        })
-    }) {
-        *popup_slot.borrow_mut() = Some((handle, view));
     }
 }
 
@@ -245,7 +138,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     let main_window_slot: MainWindowSlot = Rc::new(RefCell::new(None));
-    let popup_window_slot: PopupWindowSlot = Rc::new(RefCell::new(None));
+    let popup = PopupController::new();
 
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
 
@@ -255,8 +148,18 @@ fn main() -> anyhow::Result<()> {
         let drafts_r = drafts.clone();
         let ui_r = ui_settings.clone();
         let ipc_r = ipc_addr.clone();
+        let popup_r = popup.clone();
         app.on_reopen(move |cx| {
-            open_or_focus_main_window(&main_slot, &ycd_r, &drafts_r, &ui_r, &ipc_r, true, cx);
+            open_or_focus_main_window(
+                &main_slot,
+                &ycd_r,
+                &drafts_r,
+                &ui_r,
+                &ipc_r,
+                &popup_r,
+                true,
+                cx,
+            );
         });
     }
 
@@ -270,18 +173,14 @@ fn main() -> anyhow::Result<()> {
 
         {
             let main_slot = main_window_slot.clone();
-            let popup_slot = popup_window_slot.clone();
+            let popup_c = popup.clone();
             cx.on_window_closed(move |_cx, closed_id| {
                 if let Ok(mut guard) = main_slot.try_borrow_mut() {
                     if guard.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
                         *guard = None;
                     }
                 }
-                if let Ok(mut guard) = popup_slot.try_borrow_mut() {
-                    if guard.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
-                        *guard = None;
-                    }
-                }
+                popup_c.on_window_closed(closed_id);
             })
             .detach();
         }
@@ -292,18 +191,30 @@ fn main() -> anyhow::Result<()> {
             &drafts,
             &ui_settings,
             &ipc_addr,
+            &popup,
             true,
             cx,
         )
         .expect("failed to open yomichan-app window");
 
+        let ui_tx_open = ui_tx.clone();
+        let ui_tx_drafts = ui_tx.clone();
+        let popup_callbacks = PopupCallbacks {
+            on_open_search: Some(Rc::new(move |query, _| {
+                let _ = ui_tx_open.send(HostUiEvent::OpenSearch { query, focus: true });
+            })),
+            on_drafts_changed: Some(Rc::new(move |_| {
+                let _ = ui_tx_drafts.send(HostUiEvent::RefreshDrafts);
+            })),
+            on_mine_entry: None,
+        };
+
         let ycd_loop = ycd.clone();
         let drafts_loop = drafts.clone();
         let ui_loop = ui_settings.clone();
         let ipc_loop = ipc_addr.clone();
-        let ui_tx_loop = ui_tx.clone();
         let main_slot_loop = main_window_slot.clone();
-        let popup_slot_loop = popup_window_slot.clone();
+        let popup_loop = popup.clone();
 
         cx.spawn(move |cx: &mut AsyncApp| {
             let mut cx = cx.clone();
@@ -319,6 +230,7 @@ fn main() -> anyhow::Result<()> {
                                     &drafts_loop,
                                     &ui_loop,
                                     &ipc_loop,
+                                    &popup_loop,
                                     focus,
                                     cx,
                                 ) {
@@ -344,18 +256,16 @@ fn main() -> anyhow::Result<()> {
                         } => {
                             let _ = cx.update(|cx| {
                                 let main_is_open = main_slot_loop.borrow().is_some();
-                                let use_popup =
-                                    prefer_popup || ui_loop.popup_mode() || !main_is_open;
+                                let use_popup = prefer_popup || !main_is_open;
                                 if use_popup {
-                                    if outcome.is_empty() && popup_slot_loop.borrow().is_none() {
+                                    if outcome.is_empty() && !popup_loop.is_open() {
                                         return;
                                     }
-                                    show_or_update_popup(
-                                        &popup_slot_loop,
+                                    popup_loop.show_or_update(
                                         &ycd_loop,
                                         &drafts_loop,
                                         &ui_loop,
-                                        &ui_tx_loop,
+                                        &popup_callbacks,
                                         outcome,
                                         sentence,
                                         anchor,
@@ -389,34 +299,26 @@ fn main() -> anyhow::Result<()> {
                         }
                         HostUiEvent::HidePopup { force } => {
                             let _ = cx.update(|cx| {
-                                if !force {
-                                    let is_pinned = popup_slot_loop
-                                        .borrow()
-                                        .as_ref()
-                                        .is_some_and(|(_, view)| view.read(cx).pinned);
-                                    if is_pinned {
-                                        return;
-                                    }
-                                }
-                                let popup = popup_slot_loop.borrow_mut().take();
-                                if let Some((handle, _)) = popup {
-                                    let _ = handle.update(cx, |_, window, _| {
-                                        window.remove_window();
-                                    });
-                                }
+                                popup_loop.hide(force, cx);
                             });
                         }
-                        HostUiEvent::ShowPopup { outcome, sentence } => {
+                        HostUiEvent::ShowPopup {
+                            outcome,
+                            sentence,
+                            anchor,
+                        } => {
                             let _ = cx.update(|cx| {
-                                show_or_update_popup(
-                                    &popup_slot_loop,
+                                if outcome.is_empty() && !popup_loop.is_open() {
+                                    return;
+                                }
+                                popup_loop.show_or_update(
                                     &ycd_loop,
                                     &drafts_loop,
                                     &ui_loop,
-                                    &ui_tx_loop,
+                                    &popup_callbacks,
                                     outcome,
                                     sentence,
-                                    None,
+                                    anchor,
                                     cx,
                                 );
                             });

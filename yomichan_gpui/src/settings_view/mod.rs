@@ -203,7 +203,6 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let queue_default = self.ui_settings.queue_notes_by_default();
-        let popup_mode = self.ui_settings.popup_mode();
 
         self.ext_mgr.prune_exited();
         let ext_section = render_extensions_section(&self.ext_mgr, cx);
@@ -221,15 +220,6 @@ impl Render for SettingsView {
                 "Save notes to Drafts by default",
                 queue_default,
                 |this, next| this.ui_settings.set_queue_notes_by_default(next),
-                cx,
-            ))
-            .child(render_toggle_card(
-                "toggle-popup-mode",
-                "Floating Popup Mode (mpv / extensions)",
-                "Show a floating dictionary popup above mpv subtitles instead of updating Search. Also activates automatically when the main window is closed.",
-                "Floating Popup Mode",
-                popup_mode,
-                |this, next| this.ui_settings.set_popup_mode(next),
                 cx,
             ))
             .child(ext_section)

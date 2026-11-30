@@ -10,8 +10,7 @@ use yomichan_importer::dictionary_database::TermSourceMatchSource;
 use yomichan_ipc::DraftNotePayload;
 use yomichan_rs::{TermDictionaryEntry, TermHeadword};
 
-/// Cross-platform canonical data directory shared by `yomichan-app`, `yomichan-mpv`,
-/// `subs2s_gui`, and CLI tools.
+/// Cross-platform canonical data directory shared by `yomichan-app`, extensions, and CLI tools.
 pub fn default_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
@@ -406,7 +405,7 @@ mod tests {
                 sentence: Some("日本語を勉強する".to_string()),
                 audio_path: Some("/tmp/clip.mp3".to_string()),
                 image_path: Some("/tmp/frame.jpg".to_string()),
-                tags: vec!["mpv".to_string()],
+                tags: vec!["ext".to_string()],
                 serialized_entry_json: None,
                 profile: None,
             })
@@ -422,7 +421,7 @@ mod tests {
         assert_eq!(list[0].id, id);
         assert_eq!(list[0].term, "日本語");
         assert_eq!(list[0].audio_path.as_deref(), Some("/tmp/clip.mp3"));
-        assert_eq!(list[0].tags, vec!["mpv"]);
+        assert_eq!(list[0].tags, vec!["ext"]);
         assert_eq!(list[0].profile, DEFAULT_PROFILE);
 
         db.delete(id).expect("delete");

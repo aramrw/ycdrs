@@ -11,6 +11,7 @@ pub mod glossary;
 pub mod hover_text;
 pub mod html;
 pub mod lookup_view;
+pub mod popup_view;
 pub mod search_view;
 pub mod service;
 pub mod settings_view;
@@ -29,6 +30,10 @@ pub use extension::{
 };
 pub use hover_text::{HoverText, char_range_at};
 pub use lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
+pub use popup_view::{
+    DictionaryPopupView, MineEntryInterceptor, PopupCallbacks, PopupController,
+    popup_bounds_for_anchor,
+};
 pub use search_view::{SearchView, SearchViewEvent};
 pub use service::{
     LookupOutcome, SharedYomichan, lookup_at_byte_offset, lookup_text, slice_from_byte_offset,
