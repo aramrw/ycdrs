@@ -75,9 +75,11 @@ impl DictionaryPopupView {
         cx: &mut Context<Self>,
     ) -> Self {
         let queue_default = ui_settings.queue_notes_by_default();
+        let stylesheets = ycd.load_compiled_stylesheets();
         let results_view = cx.new(|cx| {
             let mut v = LookupResultsView::new(window, cx);
             v.set_queue_notes_by_default(queue_default, cx);
+            v.set_stylesheets(stylesheets, cx);
             v
         });
 

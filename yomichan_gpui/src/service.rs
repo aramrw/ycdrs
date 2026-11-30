@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -5,6 +6,8 @@ use gpui_kit::Global;
 use parking_lot::RwLock;
 use yomichan_rs::settings::core::SearchResolution;
 use yomichan_rs::{SearchSegment, TermDictionaryEntry, Yomichan};
+
+use crate::css::{Stylesheet, parse_stylesheet};
 
 /// Maximum number of characters sliced from the hovered cursor position for scanning.
 const MAX_SCAN_CHARS: usize = 48;
@@ -36,6 +39,15 @@ impl SharedYomichan {
             .get_index(opts.current_profile)
             .map(|(k, _)| k.clone())
             .unwrap_or_else(|| crate::drafts::DEFAULT_PROFILE.to_string())
+    }
+
+    /// Loads and compiles every dictionary's `styles.css` from the database into [`Stylesheet`]s.
+    pub fn load_compiled_stylesheets(&self) -> HashMap<String, Arc<Stylesheet>> {
+        let raw_styles = self.0.read().dictionary_styles().unwrap_or_default();
+        raw_styles
+            .into_iter()
+            .map(|(title, raw_css)| (title, Arc::new(parse_stylesheet(&raw_css))))
+            .collect()
     }
 }
 

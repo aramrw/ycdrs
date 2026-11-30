@@ -61,7 +61,12 @@ impl SearchView {
         let input_state = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search word or paste sentence…")
         });
-        let results_view = cx.new(|cx| LookupResultsView::new(window, cx));
+        let stylesheets = ycd.load_compiled_stylesheets();
+        let results_view = cx.new(|cx| {
+            let mut v = LookupResultsView::new(window, cx);
+            v.set_stylesheets(stylesheets, cx);
+            v
+        });
 
         let input_sub = cx.subscribe_in(&input_state, window, |this, _, ev, _window, cx| {
             match ev {

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -12,7 +12,10 @@ use gpui_kit::{
 };
 use yomichan_importer::structured_content::TermGlossaryContentGroup;
 
-use crate::html::{GlossaryNode, extract_yomitan_query_link, parse_glossary_blocks};
+use crate::css::{DomNode, Stylesheet, parse_html, render_styled_dom};
+use crate::html::{GlossaryNode, extract_yomitan_query_link};
+
+static EMPTY_STYLESHEET: LazyLock<Stylesheet> = LazyLock::new(Stylesheet::default);
 
 /// Callback invoked when a Yomitan cross-reference link inside a definition is clicked.
 pub type OnGlossaryLinkClick = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
@@ -20,11 +23,8 @@ pub type OnGlossaryLinkClick = Arc<dyn Fn(String, &mut Window, &mut App) + Send 
 /// Callback invoked when a collapsible `<details>` block inside a definition is toggled.
 pub type OnToggleDetail = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 
-/// Renders a single [`TermGlossaryContentGroup`] natively in GPUI without a WebView.
-///
-/// When `plain_text_mode` is `false`, `<details><summary>` disclosures are extracted and
-/// rendered with native `Collapsible` controls while remaining rich HTML is passed to
-/// `TextView::html` with selection and cross-reference links enabled.
+/// Renders a single [`TermGlossaryContentGroup`] natively in GPUI using the generic
+/// DOM + CSS compiler.
 pub fn render_glossary_entry(
     base_id: impl Into<String>,
     group: &TermGlossaryContentGroup,
@@ -36,12 +36,48 @@ pub fn render_glossary_entry(
 ) -> AnyElement {
     let raw_html = group.as_html();
     if !plain_text_mode && !raw_html.trim().is_empty() {
-        let blocks = parse_glossary_blocks(raw_html);
-        return render_parsed_glossary_entry(
+        let dom = parse_html(raw_html);
+        return render_styled_glossary_entry(
             base_id,
             group,
-            &blocks,
+            &dom,
+            None,
             plain_text_mode,
+            expanded_details,
+            on_link_click,
+            on_toggle_detail,
+            cx,
+        );
+    }
+
+    let plain = group.to_plain_text();
+    let fg = cx.theme().foreground;
+    div()
+        .text_sm()
+        .text_color(fg)
+        .child(SharedString::from(plain.to_string()))
+        .into_any_element()
+}
+
+/// Renders a pre-parsed [`DomNode`] slice with an optional compiled dictionary [`Stylesheet`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_styled_glossary_entry(
+    base_id: impl Into<String>,
+    group: &TermGlossaryContentGroup,
+    parsed_dom: &[DomNode],
+    stylesheet: Option<&Stylesheet>,
+    plain_text_mode: bool,
+    expanded_details: &HashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    cx: &App,
+) -> AnyElement {
+    let base_id = base_id.into();
+    if !plain_text_mode && !parsed_dom.is_empty() {
+        return render_styled_dom(
+            &base_id,
+            parsed_dom,
+            stylesheet.unwrap_or(&EMPTY_STYLESHEET),
             expanded_details,
             on_link_click,
             on_toggle_detail,

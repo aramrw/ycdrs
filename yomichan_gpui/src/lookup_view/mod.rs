@@ -19,9 +19,9 @@ use gpui_kit::{
 };
 use yomichan_rs::TermDictionaryEntry;
 
+use crate::css::{DomNode, Stylesheet, parse_html};
 use crate::glossary::{OnGlossaryLinkClick, OnToggleDetail};
-use crate::html::{GlossaryNode, parse_glossary_blocks};
-use crate::service::LookupOutcome;
+use crate::service::{LookupOutcome, SharedYomichan};
 
 use badges::count_tag;
 use entry_card::render_entry_card;
@@ -52,13 +52,13 @@ pub enum LookupResultsEvent {
 
 struct HistoryEntry {
     outcome: LookupOutcome,
-    /// Pre-parsed glossary blocks indexed as `[entry_idx][def_idx][group_idx]`.
-    parsed_glossaries: Vec<Vec<Vec<Vec<GlossaryNode>>>>,
+    /// Pre-parsed glossary DOM trees indexed as `[entry_idx][def_idx][group_idx]`.
+    parsed_doms: Vec<Vec<Vec<Vec<DomNode>>>>,
 }
 
 impl HistoryEntry {
     fn from_outcome(outcome: LookupOutcome) -> Self {
-        let parsed_glossaries = outcome
+        let parsed_doms = outcome
             .entries
             .iter()
             .map(|entry| {
@@ -73,7 +73,7 @@ impl HistoryEntry {
                                 if raw.trim().is_empty() {
                                     Vec::new()
                                 } else {
-                                    parse_glossary_blocks(raw)
+                                    parse_html(raw)
                                 }
                             })
                             .collect()
@@ -83,7 +83,7 @@ impl HistoryEntry {
             .collect();
         Self {
             outcome,
-            parsed_glossaries,
+            parsed_doms,
         }
     }
 }
@@ -97,6 +97,8 @@ pub struct LookupResultsView {
     existing_anki_terms: HashSet<String>,
     drafted_terms: HashSet<String>,
     expanded_details: HashSet<String>,
+    stylesheets: HashMap<String, Arc<Stylesheet>>,
+    checked_dicts: HashSet<String>,
     queue_notes_by_default: bool,
     plain_text_mode: bool,
 }
@@ -104,7 +106,13 @@ pub struct LookupResultsView {
 impl EventEmitter<LookupResultsEvent> for LookupResultsView {}
 
 impl LookupResultsView {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let stylesheets = cx
+            .try_global::<SharedYomichan>()
+            .map(|ycd| ycd.load_compiled_stylesheets())
+            .unwrap_or_default();
+        let checked_dicts = stylesheets.keys().cloned().collect();
+
         Self {
             history: Vec::new(),
             sentence_context: None,
@@ -112,8 +120,46 @@ impl LookupResultsView {
             existing_anki_terms: HashSet::new(),
             drafted_terms: HashSet::new(),
             expanded_details: HashSet::new(),
+            stylesheets,
+            checked_dicts,
             queue_notes_by_default: true,
             plain_text_mode: false,
+        }
+    }
+
+    /// Updates the compiled per-dictionary CSS stylesheets used when rendering definitions.
+    pub fn set_stylesheets(
+        &mut self,
+        stylesheets: HashMap<String, Arc<Stylesheet>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.checked_dicts = stylesheets.keys().cloned().collect();
+        self.stylesheets = stylesheets;
+        cx.notify();
+    }
+
+    fn ensure_stylesheets_for_outcome(&mut self, outcome: &LookupOutcome, cx: &App) {
+        let missing = outcome.entries.iter().any(|entry| {
+            entry
+                .definitions
+                .iter()
+                .any(|def| !self.checked_dicts.contains(&def.dictionary))
+        });
+        if !missing {
+            return;
+        }
+
+        if let Some(ycd) = cx.try_global::<SharedYomichan>() {
+            let loaded = ycd.load_compiled_stylesheets();
+            for (k, v) in loaded {
+                self.checked_dicts.insert(k.clone());
+                self.stylesheets.insert(k, v);
+            }
+        }
+        for entry in &outcome.entries {
+            for def in &entry.definitions {
+                self.checked_dicts.insert(def.dictionary.clone());
+            }
         }
     }
 
@@ -170,6 +216,7 @@ impl LookupResultsView {
         sentence: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_stylesheets_for_outcome(&outcome, cx);
         self.history.clear();
         self.history.push(HistoryEntry::from_outcome(outcome));
         self.sentence_context = sentence;
@@ -191,6 +238,7 @@ impl LookupResultsView {
 
     /// Pushes a recursive definition-link lookup onto the navigation stack.
     pub fn push_recursive_result(&mut self, outcome: LookupOutcome, cx: &mut Context<Self>) {
+        self.ensure_stylesheets_for_outcome(&outcome, cx);
         self.history.push(HistoryEntry::from_outcome(outcome));
         self.anki_status.clear();
         self.existing_anki_terms.clear();
@@ -387,11 +435,12 @@ impl Render for LookupResultsView {
         } else {
             for (idx, entry) in current.outcome.entries.iter().enumerate() {
                 let status = self.anki_status.get(&idx).map(String::as_str);
-                let parsed_defs = current.parsed_glossaries.get(idx).map(Vec::as_slice);
+                let parsed_defs = current.parsed_doms.get(idx).map(Vec::as_slice);
                 list = list.child(render_entry_card(
                     idx,
                     entry,
                     parsed_defs,
+                    &self.stylesheets,
                     history_depth,
                     plain_text_mode,
                     queue_default,

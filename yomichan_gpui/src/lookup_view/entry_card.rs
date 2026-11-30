@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
@@ -19,10 +20,10 @@ use gpui_kit::{
 use yomichan_importer::dictionary_database::Pronunciation;
 use yomichan_rs::TermDictionaryEntry;
 
+use crate::css::{DomNode, Stylesheet};
 use crate::glossary::{
-    OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry, render_parsed_glossary_entry,
+    OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry, render_styled_glossary_entry,
 };
-use crate::html::GlossaryNode;
 
 use super::badges::{dictionary_tag, frequency_tag, inflection_tag, pitch_tag};
 use super::{LookupResultsEvent, LookupResultsView, MineMode};
@@ -45,7 +46,8 @@ fn escape_html(s: &str) -> String {
 pub fn render_entry_card(
     entry_idx: usize,
     entry: &TermDictionaryEntry,
-    parsed_defs: Option<&[Vec<Vec<GlossaryNode>>]>,
+    parsed_defs: Option<&[Vec<Vec<DomNode>>]>,
+    stylesheets: &HashMap<String, Arc<Stylesheet>>,
     history_depth: usize,
     plain_text_mode: bool,
     queue_notes_by_default: bool,
@@ -324,15 +326,17 @@ pub fn render_entry_card(
             );
         }
 
+        let dict_stylesheet = stylesheets.get(&def.dictionary).map(Arc::as_ref);
         let parsed_groups = parsed_defs.and_then(|defs| defs.get(def_idx));
         let mut gloss_col = v_flex().w_full().gap_1().pl_2();
         for (g_idx, group) in def.entries.iter().enumerate() {
             let base_id = format!("gloss-{history_depth}-{entry_idx}-{def_idx}-{g_idx}");
             let gloss_el = match parsed_groups.and_then(|groups| groups.get(g_idx)) {
-                Some(parsed_blocks) => render_parsed_glossary_entry(
+                Some(parsed_dom) => render_styled_glossary_entry(
                     base_id,
                     group,
-                    parsed_blocks,
+                    parsed_dom,
+                    dict_stylesheet,
                     plain_text_mode,
                     expanded_details,
                     on_link_click.clone(),

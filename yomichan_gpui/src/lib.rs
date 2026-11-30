@@ -4,6 +4,7 @@
 //! and zero WebView dependencies.
 
 pub mod anki_view;
+pub mod css;
 pub mod dictionaries_view;
 pub mod drafts;
 pub mod extension;
