@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window,
     assets::IconName,
     component::{
@@ -11,9 +11,10 @@ use gpui_kit::{
         h_flex,
         hover_card::HoverCard,
         tag::Tag,
+        text::TextView,
         v_flex,
     },
-    div,
+    div, px,
 };
 use yomichan_importer::dictionary_database::Pronunciation;
 use yomichan_rs::TermDictionaryEntry;
@@ -25,6 +26,19 @@ use crate::html::GlossaryNode;
 
 use super::badges::{dictionary_tag, frequency_tag, inflection_tag, pitch_tag};
 use super::{LookupResultsEvent, LookupResultsView, MineMode};
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
 /// Renders a single dictionary entry card inside [`LookupResultsView`].
 #[allow(clippy::too_many_arguments)]
@@ -58,25 +72,33 @@ pub fn render_entry_card(
         drafted_terms.contains(&hw.term) || drafted_terms.contains(&hw.term.to_lowercase())
     });
 
-    let mut headwords_row = h_flex().flex_wrap().items_baseline().gap_2();
+    let mut headwords_row = h_flex().flex_1().min_w(px(0.0)).flex_wrap().items_baseline().gap_2();
     for (hw_idx, hw) in entry.headwords.iter().take(4).enumerate() {
         let mut hw_block = h_flex().items_baseline().gap_1();
         if hw_idx > 0 {
             hw_block = hw_block.child(div().text_sm().text_color(muted).child("・"));
         }
         hw_block = hw_block.child(
-            div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::BOLD)
-                .text_color(fg)
-                .child(SharedString::from(hw.term.clone())),
+            TextView::html(
+                ElementId::Name(format!("hw-term-{history_depth}-{entry_idx}-{hw_idx}").into()),
+                SharedString::from(escape_html(&hw.term)),
+            )
+            .selectable(true)
+            .text_lg()
+            .font_weight(gpui_kit::FontWeight::BOLD)
+            .text_color(fg),
         );
         if !hw.reading.is_empty() && hw.reading != hw.term {
             hw_block = hw_block.child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(SharedString::from(format!("【{}】", hw.reading))),
+                TextView::html(
+                    ElementId::Name(
+                        format!("hw-reading-{history_depth}-{entry_idx}-{hw_idx}").into(),
+                    ),
+                    SharedString::from(format!("【{}】", escape_html(&hw.reading))),
+                )
+                .selectable(true)
+                .text_sm()
+                .text_color(muted),
             );
         }
         headwords_row = headwords_row.child(hw_block);
