@@ -2,9 +2,10 @@ pub mod badges;
 mod entry_card;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
+    AnyElement, App, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window,
     assets::IconName,
     component::{
@@ -18,6 +19,8 @@ use gpui_kit::{
 };
 use yomichan_rs::TermDictionaryEntry;
 
+use crate::glossary::{OnGlossaryLinkClick, OnToggleDetail};
+use crate::html::{GlossaryNode, parse_glossary_blocks};
 use crate::service::LookupOutcome;
 
 use badges::count_tag;
@@ -47,10 +50,48 @@ pub enum LookupResultsEvent {
     OpenInAnki { term: String },
 }
 
+struct HistoryEntry {
+    outcome: LookupOutcome,
+    /// Pre-parsed glossary blocks indexed as `[entry_idx][def_idx][group_idx]`.
+    parsed_glossaries: Vec<Vec<Vec<Vec<GlossaryNode>>>>,
+}
+
+impl HistoryEntry {
+    fn from_outcome(outcome: LookupOutcome) -> Self {
+        let parsed_glossaries = outcome
+            .entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .definitions
+                    .iter()
+                    .map(|def| {
+                        def.entries
+                            .iter()
+                            .map(|group| {
+                                let raw = group.as_html();
+                                if raw.trim().is_empty() {
+                                    Vec::new()
+                                } else {
+                                    parse_glossary_blocks(raw)
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            outcome,
+            parsed_glossaries,
+        }
+    }
+}
+
 /// Pure-GPUI dictionary entry viewer with Monokakido-style recursive lookup history,
 /// color-coded frequencies, Anki existence badges, HTML/plain-text toggle, and scrolling.
 pub struct LookupResultsView {
-    history: Vec<LookupOutcome>,
+    history: Vec<HistoryEntry>,
     sentence_context: Option<String>,
     anki_status: HashMap<usize, String>,
     existing_anki_terms: HashSet<String>,
@@ -96,7 +137,7 @@ impl LookupResultsView {
         let mut changed = self.drafted_terms != terms;
         self.drafted_terms = terms;
 
-        if let Some(entries) = self.history.last().map(|o| &o.entries) {
+        if let Some(entries) = self.history.last().map(|h| &h.outcome.entries) {
             let mut to_clear = Vec::new();
             for (idx, status) in &self.anki_status {
                 if matches!(status.as_str(), "Saved" | "Drafted") {
@@ -130,7 +171,7 @@ impl LookupResultsView {
         cx: &mut Context<Self>,
     ) {
         self.history.clear();
-        self.history.push(outcome);
+        self.history.push(HistoryEntry::from_outcome(outcome));
         self.sentence_context = sentence;
         self.anki_status.clear();
         self.existing_anki_terms.clear();
@@ -150,7 +191,7 @@ impl LookupResultsView {
 
     /// Pushes a recursive definition-link lookup onto the navigation stack.
     pub fn push_recursive_result(&mut self, outcome: LookupOutcome, cx: &mut Context<Self>) {
-        self.history.push(outcome);
+        self.history.push(HistoryEntry::from_outcome(outcome));
         self.anki_status.clear();
         self.existing_anki_terms.clear();
         self.expanded_details.clear();
@@ -175,6 +216,33 @@ impl LookupResultsView {
         cx.notify();
     }
 
+    pub(crate) fn emit_mine_entry(
+        &mut self,
+        entry_idx: usize,
+        mode: MineMode,
+        status: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .history
+            .last()
+            .and_then(|h| h.outcome.entries.get(entry_idx))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(s) = status {
+            self.anki_status.insert(entry_idx, s.to_string());
+            cx.notify();
+        }
+        cx.emit(LookupResultsEvent::MineEntry {
+            entry_idx,
+            entry,
+            sentence: self.sentence_context.clone(),
+            mode,
+        });
+    }
+
     /// Updates the Anki mining status badge for a specific entry index in the active view.
     pub fn set_anki_status(&mut self, entry_idx: usize, status: String, cx: &mut Context<Self>) {
         self.anki_status.insert(entry_idx, status);
@@ -196,7 +264,7 @@ impl LookupResultsView {
 
     /// Returns the currently visible [`LookupOutcome`], if any.
     pub fn current(&self) -> Option<&LookupOutcome> {
-        self.history.last()
+        self.history.last().map(|h| &h.outcome)
     }
 
     fn toggle_plain_text(&mut self, cx: &mut Context<Self>) {
@@ -204,7 +272,7 @@ impl LookupResultsView {
         cx.notify();
     }
 
-    fn render_header(&self, outcome: &LookupOutcome, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, outcome: &LookupOutcome, cx: &Context<Self>) -> AnyElement {
         let fg = cx.theme().foreground;
         let border = cx.theme().border;
         let can_go_back = self.history.len() > 1;
@@ -274,7 +342,7 @@ impl Render for LookupResultsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border_color = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
-        let Some(outcome) = self.history.last().cloned() else {
+        let Some(current) = self.history.last() else {
             return div()
                 .w_full()
                 .p_4()
@@ -284,17 +352,28 @@ impl Render for LookupResultsView {
                 .into_any_element();
         };
 
-        let header = self.render_header(&outcome, cx);
+        let header = self.render_header(&current.outcome, cx);
         let history_depth = self.history.len();
         let plain_text_mode = self.plain_text_mode;
         let queue_default = self.queue_notes_by_default;
-        let sentence_context = self.sentence_context.clone();
-        let existing_terms = self.existing_anki_terms.clone();
-        let drafted_terms = self.drafted_terms.clone();
-        let expanded_details = self.expanded_details.clone();
+
+        let link_view_handle = cx.entity().clone();
+        let on_link_click: OnGlossaryLinkClick =
+            Arc::new(move |query, _window, cx: &mut App| {
+                link_view_handle.update(cx, |_, cx| {
+                    cx.emit(LookupResultsEvent::RecursiveLookup(query));
+                });
+            });
+
+        let detail_view_handle = cx.entity().clone();
+        let on_toggle_detail: OnToggleDetail = Arc::new(move |key, _window, cx: &mut App| {
+            detail_view_handle.update(cx, |this, cx| {
+                this.toggle_detail(key, cx);
+            });
+        });
 
         let mut list = v_flex().w_full().gap_2().pr_3();
-        if outcome.entries.is_empty() {
+        if current.outcome.entries.is_empty() {
             list = list.child(
                 div()
                     .p_3()
@@ -306,19 +385,22 @@ impl Render for LookupResultsView {
                     .child("No dictionary entries found."),
             );
         } else {
-            for (idx, entry) in outcome.entries.iter().enumerate() {
+            for (idx, entry) in current.outcome.entries.iter().enumerate() {
                 let status = self.anki_status.get(&idx).map(String::as_str);
+                let parsed_defs = current.parsed_glossaries.get(idx).map(Vec::as_slice);
                 list = list.child(render_entry_card(
                     idx,
                     entry,
+                    parsed_defs,
                     history_depth,
                     plain_text_mode,
                     queue_default,
                     status,
-                    &existing_terms,
-                    &drafted_terms,
-                    &expanded_details,
-                    sentence_context.clone(),
+                    &self.existing_anki_terms,
+                    &self.drafted_terms,
+                    &self.expanded_details,
+                    &on_link_click,
+                    &on_toggle_detail,
                     cx,
                 ));
             }

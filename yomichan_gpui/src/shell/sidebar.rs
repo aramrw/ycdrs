@@ -41,15 +41,8 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
     let border = cx.theme().border;
     let secondary = cx.theme().secondary;
 
-    let active_profile = shell.ycd.active_profile_name();
-    let draft_count = shell.drafts_db.count_for_profile(&active_profile);
-    let dict_count = shell
-        .ycd
-        .0
-        .read()
-        .dictionary_summaries()
-        .map(|s| s.len())
-        .unwrap_or(0);
+    let draft_count = shell.cached_draft_count;
+    let dict_count = shell.cached_dict_count;
 
     let mut anki_row = h_flex().w_full().items_center().gap_1p5().child(
         div().flex_1().child(nav_button(

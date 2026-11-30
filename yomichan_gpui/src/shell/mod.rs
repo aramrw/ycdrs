@@ -44,6 +44,8 @@ pub struct AppShell {
     ipc_addr: String,
     active_page: ActivePage,
     anki_connected: Option<bool>,
+    pub(super) cached_dict_count: usize,
+    pub(super) cached_draft_count: usize,
     search_view: Entity<SearchView>,
     dictionaries_view: Entity<DictionariesView>,
     anki_view: Entity<AnkiView>,
@@ -76,6 +78,7 @@ impl AppShell {
 
         let dicts_sub = cx.subscribe(&dictionaries_view, |this, _, ev, cx| match ev {
             DictionariesViewEvent::Changed => {
+                this.refresh_sidebar_counts();
                 this.search_view.update(cx, |v, cx| {
                     v.sync_metadata(cx);
                     v.rerun_current_search(cx);
@@ -94,6 +97,7 @@ impl AppShell {
         let search_sub =
             cx.subscribe_in(&search_view, window, |this, _, ev, window, cx| match ev {
                 SearchViewEvent::DraftsChanged => {
+                    this.refresh_sidebar_counts();
                     this.anki_view.update(cx, |v, cx| {
                         v.reload_drafts();
                         cx.notify();
@@ -107,6 +111,7 @@ impl AppShell {
 
         let anki_sub = cx.subscribe(&anki_view, |this, _, ev, cx| match ev {
             AnkiViewEvent::DraftsChanged => {
+                this.refresh_sidebar_counts();
                 this.search_view
                     .update(cx, |v, cx| v.sync_drafts_and_recheck(cx));
                 cx.notify();
@@ -139,12 +144,14 @@ impl AppShell {
             registered.push(RegisteredExtension { id, title, view });
         }
 
-        Self {
+        let mut shell = Self {
             ycd,
             drafts_db,
             ipc_addr,
             active_page: ActivePage::Search,
             anki_connected: None,
+            cached_dict_count: 0,
+            cached_draft_count: 0,
             search_view,
             dictionaries_view,
             anki_view,
@@ -152,7 +159,15 @@ impl AppShell {
             extensions: registered,
             extension_index,
             _subscriptions: vec![dicts_sub, settings_sub, search_sub, anki_sub],
-        }
+        };
+        shell.refresh_sidebar_counts();
+        shell
+    }
+
+    fn refresh_sidebar_counts(&mut self) {
+        let active_profile = self.ycd.active_profile_name();
+        self.cached_draft_count = self.drafts_db.count_for_profile(&active_profile);
+        self.cached_dict_count = self.ycd.0.read().dictionary_count().unwrap_or(0);
     }
 
     /// Switches to the Search page and executes `query` immediately.
@@ -172,6 +187,7 @@ impl AppShell {
 
     /// Reloads pending Anki drafts (e.g. after an IPC extension queues a card).
     pub fn refresh_drafts(&mut self, cx: &mut Context<Self>) {
+        self.refresh_sidebar_counts();
         self.anki_view.update(cx, |v, cx| {
             v.reload_drafts();
             cx.notify();
@@ -182,6 +198,7 @@ impl AppShell {
     }
 
     fn sync_all_views_for_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_sidebar_counts();
         self.search_view.update(cx, |v, cx| {
             v.sync_metadata(cx);
             v.sync_drafts_and_recheck(cx);
@@ -209,12 +226,14 @@ impl AppShell {
                 self.search_view.update(cx, |v, cx| v.sync_metadata(cx));
             }
             ActivePage::Dictionaries => {
+                self.refresh_sidebar_counts();
                 self.dictionaries_view.update(cx, |v, cx| {
                     v.reload_from_db();
                     cx.notify();
                 });
             }
             ActivePage::Anki => {
+                self.refresh_sidebar_counts();
                 self.anki_view.update(cx, |v, cx| {
                     v.reload_drafts();
                     cx.notify();

@@ -169,9 +169,8 @@ pub fn lookup_at_byte_offset(
     text: &str,
     byte_offset: usize,
 ) -> anyhow::Result<Option<(usize, LookupOutcome)>> {
-    let resolution = ycd
-        .0
-        .read()
+    let guard = ycd.0.read();
+    let resolution = guard
         .with_profile(|p| p.options().translation.search_resolution)
         .unwrap_or(SearchResolution::Letter);
     let effective_offset = if resolution == SearchResolution::Word {
@@ -192,10 +191,10 @@ pub fn lookup_at_byte_offset(
         return Ok(None);
     }
 
-    let result = ycd.0.read().search(slice)?;
-    let (matched_text, matched_byte_len, entries) = match result.segments.first() {
+    let (matched_text, matched_byte_len, entries) = match guard.search_first(slice)? {
         Some(seg) if !seg.entries.is_empty() => {
-            (seg.text.clone(), seg.text.len(), seg.entries.clone())
+            let len = seg.text.len();
+            (seg.text, len, seg.entries)
         }
         _ => (String::new(), 0, Vec::new()),
     };
@@ -207,7 +206,7 @@ pub fn lookup_at_byte_offset(
             matched_text,
             matched_byte_len,
             entries,
-            segments: result.segments,
+            segments: Vec::new(),
         },
     )))
 }

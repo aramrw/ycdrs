@@ -1,9 +1,8 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window,
     assets::IconName,
     component::{
@@ -19,15 +18,20 @@ use gpui_kit::{
 use yomichan_importer::dictionary_database::Pronunciation;
 use yomichan_rs::TermDictionaryEntry;
 
-use crate::glossary::render_glossary_entry;
+use crate::glossary::{
+    OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry, render_parsed_glossary_entry,
+};
+use crate::html::GlossaryNode;
 
 use super::badges::{dictionary_tag, frequency_tag, inflection_tag, pitch_tag};
 use super::{LookupResultsEvent, LookupResultsView, MineMode};
 
 /// Renders a single dictionary entry card inside [`LookupResultsView`].
+#[allow(clippy::too_many_arguments)]
 pub fn render_entry_card(
     entry_idx: usize,
     entry: &TermDictionaryEntry,
+    parsed_defs: Option<&[Vec<Vec<GlossaryNode>>]>,
     history_depth: usize,
     plain_text_mode: bool,
     queue_notes_by_default: bool,
@@ -35,8 +39,9 @@ pub fn render_entry_card(
     existing_anki_terms: &HashSet<String>,
     drafted_terms: &HashSet<String>,
     expanded_details: &HashSet<String>,
-    sentence_context: Option<String>,
-    cx: &mut Context<LookupResultsView>,
+    on_link_click: &OnGlossaryLinkClick,
+    on_toggle_detail: &OnToggleDetail,
+    cx: &Context<LookupResultsView>,
 ) -> AnyElement {
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
@@ -44,21 +49,6 @@ pub fn render_entry_card(
     let secondary = cx.theme().secondary;
 
     let view_handle = cx.entity().clone();
-    let link_view_handle = cx.entity().clone();
-    let on_link_click: Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync> =
-        Arc::new(move |query, _window, cx| {
-            link_view_handle.update(cx, |_, cx| {
-                cx.emit(LookupResultsEvent::RecursiveLookup(query));
-            });
-        });
-
-    let detail_view_handle = cx.entity().clone();
-    let on_toggle_detail: Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync> =
-        Arc::new(move |key, _window, cx| {
-            detail_view_handle.update(cx, |this, cx| {
-                this.toggle_detail(key, cx);
-            });
-        });
 
     let exists_in_anki = entry.headwords.iter().any(|hw| {
         existing_anki_terms.contains(&hw.term)
@@ -97,7 +87,6 @@ pub fn render_entry_card(
         .first()
         .map(|hw| hw.term.clone())
         .unwrap_or_default();
-    let entry_clone = entry.clone();
     let default_label = if queue_notes_by_default {
         "Save"
     } else {
@@ -113,7 +102,6 @@ pub fn render_entry_card(
 
     let action_control: AnyElement = if !show_hover_actions {
         let label = anki_status.unwrap_or(default_label).to_string();
-        let sentence_for_btn = sentence_context.clone();
         Button::new(("mine-entry", entry_idx))
             .success()
             .xsmall()
@@ -121,13 +109,7 @@ pub fn render_entry_card(
             .label(label)
             .on_click(move |_, _, cx| {
                 view_handle.update(cx, |this, cx| {
-                    this.set_anki_status(entry_idx, "Saving…".to_string(), cx);
-                    cx.emit(LookupResultsEvent::MineEntry {
-                        entry_idx,
-                        entry: entry_clone.clone(),
-                        sentence: sentence_for_btn.clone(),
-                        mode: MineMode::Default,
-                    });
+                    this.emit_mine_entry(entry_idx, MineMode::Default, Some("Saving…"), cx);
                 });
             })
             .into_any_element()
@@ -137,8 +119,6 @@ pub fn render_entry_card(
             .to_string();
         let term_for_trigger = primary_term.clone();
         let view_for_trigger = view_handle.clone();
-        let entry_for_trigger = entry_clone.clone();
-        let sentence_for_trigger = sentence_context.clone();
 
         let trigger = Button::new(("mine-entry-in-anki", entry_idx))
             .success()
@@ -152,13 +132,7 @@ pub fn render_entry_card(
                             term: term_for_trigger.clone(),
                         });
                     } else {
-                        this.set_anki_status(entry_idx, "Saving…".to_string(), cx);
-                        cx.emit(LookupResultsEvent::MineEntry {
-                            entry_idx,
-                            entry: entry_for_trigger.clone(),
-                            sentence: sentence_for_trigger.clone(),
-                            mode: MineMode::Default,
-                        });
+                        this.emit_mine_entry(entry_idx, MineMode::Default, Some("Saving…"), cx);
                     }
                 });
             });
@@ -167,15 +141,10 @@ pub fn render_entry_card(
         let term_browse = primary_term.clone();
 
         let view_dup = view_handle.clone();
-        let entry_dup = entry_clone.clone();
-        let sentence_dup = sentence_context.clone();
-
-        let view_draft = view_handle.clone();
-        let entry_draft = entry_clone;
-        let sentence_draft = sentence_context.clone();
+        let view_draft = view_handle;
 
         HoverCard::new(("anki-actions-hover", entry_idx))
-            .anchor(Anchor::TopRight)
+            .anchor(gpui_kit::Anchor::TopRight)
             .open_delay(Duration::from_millis(90))
             .close_delay(Duration::from_millis(240))
             .p_1()
@@ -227,17 +196,14 @@ pub fn render_entry_card(
                         )
                         .on_click({
                             let view_dup = view_dup.clone();
-                            let entry_dup = entry_dup.clone();
-                            let sentence_dup = sentence_dup.clone();
                             move |_, _, cx| {
                                 view_dup.update(cx, |this, cx| {
-                                    this.set_anki_status(entry_idx, "Adding…".to_string(), cx);
-                                    cx.emit(LookupResultsEvent::MineEntry {
+                                    this.emit_mine_entry(
                                         entry_idx,
-                                        entry: entry_dup.clone(),
-                                        sentence: sentence_dup.clone(),
-                                        mode: MineMode::AddDuplicateToAnki,
-                                    });
+                                        MineMode::AddDuplicateToAnki,
+                                        Some("Adding…"),
+                                        cx,
+                                    );
                                 });
                             }
                         }),
@@ -250,17 +216,14 @@ pub fn render_entry_card(
                         )
                         .on_click({
                             let view_draft = view_draft.clone();
-                            let entry_draft = entry_draft.clone();
-                            let sentence_draft = sentence_draft.clone();
                             move |_, _, cx| {
                                 view_draft.update(cx, |this, cx| {
-                                    this.set_anki_status(entry_idx, "Saving…".to_string(), cx);
-                                    cx.emit(LookupResultsEvent::MineEntry {
+                                    this.emit_mine_entry(
                                         entry_idx,
-                                        entry: entry_draft.clone(),
-                                        sentence: sentence_draft.clone(),
-                                        mode: MineMode::SaveDraft,
-                                    });
+                                        MineMode::SaveDraft,
+                                        Some("Saving…"),
+                                        cx,
+                                    );
                                 });
                             }
                         }),
@@ -339,18 +302,32 @@ pub fn render_entry_card(
             );
         }
 
+        let parsed_groups = parsed_defs.and_then(|defs| defs.get(def_idx));
         let mut gloss_col = v_flex().w_full().gap_1().pl_2();
         for (g_idx, group) in def.entries.iter().enumerate() {
             let base_id = format!("gloss-{history_depth}-{entry_idx}-{def_idx}-{g_idx}");
-            gloss_col = gloss_col.child(render_glossary_entry(
-                base_id,
-                group,
-                plain_text_mode,
-                expanded_details,
-                on_link_click.clone(),
-                on_toggle_detail.clone(),
-                cx,
-            ));
+            let gloss_el = match parsed_groups.and_then(|groups| groups.get(g_idx)) {
+                Some(parsed_blocks) => render_parsed_glossary_entry(
+                    base_id,
+                    group,
+                    parsed_blocks,
+                    plain_text_mode,
+                    expanded_details,
+                    on_link_click.clone(),
+                    on_toggle_detail.clone(),
+                    cx,
+                ),
+                None => render_glossary_entry(
+                    base_id,
+                    group,
+                    plain_text_mode,
+                    expanded_details,
+                    on_link_click.clone(),
+                    on_toggle_detail.clone(),
+                    cx,
+                ),
+            };
+            gloss_col = gloss_col.child(gloss_el);
         }
 
         defs_col = defs_col.child(

@@ -34,13 +34,47 @@ pub fn render_glossary_entry(
     on_toggle_detail: OnToggleDetail,
     cx: &App,
 ) -> AnyElement {
-    let base_id = base_id.into();
     let raw_html = group.as_html();
     if !plain_text_mode && !raw_html.trim().is_empty() {
         let blocks = parse_glossary_blocks(raw_html);
+        return render_parsed_glossary_entry(
+            base_id,
+            group,
+            &blocks,
+            plain_text_mode,
+            expanded_details,
+            on_link_click,
+            on_toggle_detail,
+            cx,
+        );
+    }
+
+    let plain = group.to_plain_text();
+    let fg = cx.theme().foreground;
+    div()
+        .text_sm()
+        .text_color(fg)
+        .child(SharedString::from(plain.to_string()))
+        .into_any_element()
+}
+
+/// Renders a pre-parsed glossary block slice without re-scanning/re-parsing HTML per frame.
+#[allow(clippy::too_many_arguments)]
+pub fn render_parsed_glossary_entry(
+    base_id: impl Into<String>,
+    group: &TermGlossaryContentGroup,
+    parsed_blocks: &[GlossaryNode],
+    plain_text_mode: bool,
+    expanded_details: &HashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    cx: &App,
+) -> AnyElement {
+    let base_id = base_id.into();
+    if !plain_text_mode && !parsed_blocks.is_empty() {
         return render_nodes(
             &base_id,
-            &blocks,
+            parsed_blocks,
             expanded_details,
             on_link_click,
             on_toggle_detail,
@@ -174,6 +208,13 @@ fn render_node(
                         .child(SharedString::from(summary.clone())),
                 );
 
+            if !is_open {
+                return Collapsible::new()
+                    .open(false)
+                    .child(trigger)
+                    .into_any_element();
+            }
+
             let content_body = render_nodes(
                 &format!("{node_key}-body"),
                 children,
@@ -184,7 +225,7 @@ fn render_node(
             );
 
             Collapsible::new()
-                .open(is_open)
+                .open(true)
                 .child(trigger)
                 .content(
                     v_flex()

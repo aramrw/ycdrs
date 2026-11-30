@@ -209,6 +209,7 @@ impl IpcClient {
     pub fn send(&self, req: &IpcRequest) -> anyhow::Result<IpcResponse> {
         let socket_addr: SocketAddr = self.addr.parse()?;
         let mut stream = TcpStream::connect_timeout(&socket_addr, self.connect_timeout)?;
+        let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(self.io_timeout))?;
         stream.set_write_timeout(Some(self.io_timeout))?;
 
@@ -347,7 +348,6 @@ impl IpcServer {
     pub fn start(addr: &str, handler: RequestHandler) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_flag = shutdown.clone();
@@ -355,16 +355,19 @@ impl IpcServer {
         let accept_thread = thread::Builder::new()
             .name("yomichan-ipc-server".to_string())
             .spawn(move || {
-                while !shutdown_flag.load(Ordering::Relaxed) {
+                while !shutdown_flag.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            if shutdown_flag.load(Ordering::SeqCst) {
+                                break;
+                            }
                             let h = handler.clone();
                             thread::spawn(move || handle_client(stream, h));
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(25));
-                        }
                         Err(err) => {
+                            if shutdown_flag.load(Ordering::SeqCst) {
+                                break;
+                            }
                             tracing::warn!("yomichan_ipc accept error: {err}");
                             thread::sleep(Duration::from_millis(100));
                         }
@@ -386,7 +389,8 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(100));
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
@@ -395,6 +399,7 @@ impl Drop for IpcServer {
 
 fn handle_client(stream: TcpStream, handler: RequestHandler) {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
