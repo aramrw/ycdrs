@@ -6,13 +6,11 @@ A pure-Rust, GPU-accelerated ([GPUI](https://www.gpui.rs/)) dictionary app built
 
 ## Features
 
-- **Multi-language lookup**: Japanese, Spanish and English, with per-language deinflection and a language badge showing active dictionaries (e.g. `4/9 dicts`).
-- **Yomitan dictionary support**: import Yomitan-format dictionaries (terms, term meta, kanji) and enable or disable them per language.
-- **Rich entry rendering**: structured glossaries, collapsible Grammar and Etymology sections, tags (`vr`, `col`, ...), and frequency badges with per-dictionary ranks, e.g. `Leipzig Spanish Web: 45224 (10)`. A built-in CSS renderer styles dictionary HTML.
-- **Anki integration**: an **In Anki** or **Save** badge shows whether a word is already a note. Mining queues a pending draft, which you can review and push to Anki from the Anki page. Setup lives in the same page.
+- **Yomitan dictionary support**. Supported languages tracked in the [Deinflector Repo](https://github.com/aramrw/deinflector).
+- **Rich entry rendering**:A built-in CSS renderer, and styles dictionary HTML without javascript so yomitan definitions look exactly as they do in the browser.
+- **Anki integration**: Save notes inside the gui without pushing to Anki. Uses [Anki Direct](https://github.com/aramrw/anki_direct).
 - **Dictionary management**: add, remove and reorder dictionaries from the Dictionaries page.
-- **Light and dark themes** and a raw **HTML** view of any result.
-- **Floating popup**: a reusable, pinnable lookup popup that extensions can drive.
+- **Floating popup**: a reusable, pinnable lookup popup that any extension can embed into any program 
 
 ## Extensions
 
