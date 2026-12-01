@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
-    SharedString, Size, StatefulInteractiveElement as _, Styled, Window,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement as _, Styled, Window,
     WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind, WindowOptions,
     assets::IconName,
     component::{
@@ -48,6 +48,8 @@ pub struct PopupCallbacks {
     /// When `None`, the popup mines directly using [`SharedYomichan`], [`PendingNotesDb`],
     /// and [`SharedUiSettings`].
     pub on_mine_entry: Option<MineEntryInterceptor>,
+    /// Optional callback invoked (deferred on `App`) when the popup is dismissed via Escape.
+    pub on_dismiss: Option<Rc<dyn Fn(&mut App)>>,
 }
 
 /// Reusable floating GPUI dictionary popup window view.
@@ -60,6 +62,7 @@ pub struct DictionaryPopupView {
     ui_settings: SharedUiSettings,
     callbacks: PopupCallbacks,
     results_view: Entity<LookupResultsView>,
+    focus_handle: FocusHandle,
     pinned: bool,
     anki_check_gen: u64,
     _sub: gpui_kit::Subscription,
@@ -246,12 +249,22 @@ impl DictionaryPopupView {
             }
         });
 
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && window.focused(cx).is_none() {
+                window.focus(&this.focus_handle, cx);
+            }
+        })
+        .detach();
+
         Self {
             ycd,
             drafts,
             ui_settings,
             callbacks,
             results_view,
+            focus_handle,
             pinned: false,
             anki_check_gen: 0,
             _sub: sub,
@@ -415,6 +428,20 @@ impl Render for DictionaryPopupView {
 
         v_flex()
             .id("ext-popup-root")
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                {
+                    cx.stop_propagation();
+                    window.remove_window();
+                    if let Some(on_dismiss) = this.callbacks.on_dismiss.clone() {
+                        gpui_kit::App::defer(cx, move |cx| on_dismiss(cx));
+                    }
+                }
+            }))
             .size_full()
             .min_h(px(0.0))
             .p_3()

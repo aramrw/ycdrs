@@ -207,6 +207,7 @@ fn main() -> anyhow::Result<()> {
                 let _ = ui_tx_drafts.send(HostUiEvent::RefreshDrafts);
             })),
             on_mine_entry: None,
+            on_dismiss: None,
         };
 
         let ycd_loop = ycd.clone();

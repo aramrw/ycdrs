@@ -136,6 +136,7 @@ impl AppShell {
                 });
             })),
             on_mine_entry: None,
+            on_dismiss: None,
         };
         let host_ctx = HostContext {
             ycd: ycd.clone(),
