@@ -2,7 +2,7 @@
 
 A pure-Rust, GPU-accelerated ([GPUI](https://www.gpui.rs/)) dictionary app built on [`yomichan_rs`](https://github.com/aramrw/yomichan_rs). It is a lightweight, Yomitan-style lookup host with Anki mining, and it can be extended by other programs over local IPC.
 
-![Search window](assets/search.png)
+<img src="assets/search.png" height="60%" width="60%"></img> 
 
 ## Features
 
@@ -20,7 +20,7 @@ A pure-Rust, GPU-accelerated ([GPUI](https://www.gpui.rs/)) dictionary app built
 
 Hover any word in the subtitles of a video playing in mpv to get an instant lookup popup, then save it to Anki.
 
-[![mpv extension](assets/mpv.jpg)](https://github.com/aramrw/ycdrs_mpv)
+<img src="assets/mpv.jpg" height="60%" width="60%"></img> 
 
 ## Workspace layout
 
@@ -33,7 +33,8 @@ Hover any word in the subtitles of a video playing in mpv to get an instant look
 ## Building
 
 ```sh
-cargo run --release -p yomichan_app
+git clone https://github.com/aramrw/ycdrs &&
+cargo +nightly install --path "ycdrs/yomichan_app"
 ```
 
 ## License
