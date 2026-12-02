@@ -67,6 +67,20 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
         anki_row = anki_row.child(div().size(px(7.0)).rounded_full().bg(dot_color));
     }
 
+    let mut ext_row = h_flex().w_full().items_center().gap_1p5().child(
+        div().flex_1().child(nav_button(
+            "nav-extensions",
+            IconName::Layers,
+            "Extensions".to_string(),
+            ActivePage::Extensions,
+            &shell.active_page,
+            cx,
+        )),
+    );
+    if shell.cached_ext_running_count > 0 {
+        ext_row = ext_row.child(div().size(px(7.0)).rounded_full().bg(cx.theme().success));
+    }
+
     let mut sidebar = v_flex()
         .w(px(210.0))
         .h_full()
@@ -112,6 +126,7 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
             cx,
         ))
         .child(anki_row)
+        .child(ext_row)
         .child(nav_button(
             "nav-settings",
             IconName::Settings,

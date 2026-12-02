@@ -349,6 +349,11 @@ impl LookupResultsView {
         self.history.last().map(|h| &h.outcome)
     }
 
+    /// Returns the sentence context associated with the current lookup, if any.
+    pub fn current_sentence(&self) -> Option<&str> {
+        self.sentence_context.as_deref()
+    }
+
     fn toggle_plain_text(&mut self, cx: &mut Context<Self>) {
         self.plain_text_mode = !self.plain_text_mode;
         let plain = self.plain_text_mode;

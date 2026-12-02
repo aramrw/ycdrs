@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tokio::sync::mpsc as async_mpsc;
 use yomichan_gpui::{
     LookupOutcome, PendingNotesDb, SharedYomichan, drafts::payload_from_entry,
@@ -26,6 +29,8 @@ pub(crate) enum HostUiEvent {
     HidePopup {
         force: bool,
     },
+    SuspendPopup,
+    RestorePopup,
     RefreshDrafts,
 }
 
@@ -34,6 +39,7 @@ pub(crate) fn handle_ipc_request(
     ycd: &SharedYomichan,
     drafts: &PendingNotesDb,
     ui_tx: &async_mpsc::UnboundedSender<HostUiEvent>,
+    popup_active: &Arc<AtomicBool>,
 ) -> IpcResponse {
     match req {
         IpcRequest::Ping => IpcResponse::Pong,
@@ -148,6 +154,17 @@ pub(crate) fn handle_ipc_request(
         IpcRequest::HidePopup { force } => {
             let _ = ui_tx.send(HostUiEvent::HidePopup { force });
             IpcResponse::Ok
+        }
+        IpcRequest::SetPopupSuspended { suspended } => {
+            let active = popup_active.load(Ordering::Relaxed);
+            if suspended {
+                if !active {
+                    let _ = ui_tx.send(HostUiEvent::SuspendPopup);
+                }
+            } else {
+                let _ = ui_tx.send(HostUiEvent::RestorePopup);
+            }
+            IpcResponse::PopupVisibility { active }
         }
         IpcRequest::QueueAnkiDraft { mut draft } => {
             let target_profile = draft

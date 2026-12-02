@@ -137,6 +137,9 @@ pub enum IpcRequest {
         #[serde(default = "default_true")]
         force: bool,
     },
+    SetPopupSuspended {
+        suspended: bool,
+    },
     QueueAnkiDraft {
         draft: DraftNotePayload,
     },
@@ -148,6 +151,9 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Pong,
     Ok,
+    PopupVisibility {
+        active: bool,
+    },
     Status {
         language: String,
         profile: String,
@@ -340,6 +346,14 @@ impl IpcClient {
         }
     }
 
+    pub fn set_popup_suspended(&self, suspended: bool) -> anyhow::Result<bool> {
+        match self.send(&IpcRequest::SetPopupSuspended { suspended })? {
+            IpcResponse::PopupVisibility { active } => Ok(active),
+            IpcResponse::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected set_popup_suspended response: {other:?}"),
+        }
+    }
+
     pub fn queue_anki_draft(&self, draft: DraftNotePayload) -> anyhow::Result<i64> {
         match self.send(&IpcRequest::QueueAnkiDraft { draft })? {
             IpcResponse::DraftQueued { id } => Ok(id),
@@ -510,6 +524,9 @@ mod tests {
                 IpcResponse::DraftQueued { id: 42 }
             }
             IpcRequest::OpenSearch { .. } | IpcRequest::HidePopup { .. } => IpcResponse::Ok,
+            IpcRequest::SetPopupSuspended { suspended } => {
+                IpcResponse::PopupVisibility { active: !suspended }
+            }
             IpcRequest::ShowPopup { byte_offset, .. } => IpcResponse::HoverMatch {
                 start_byte: byte_offset.unwrap_or(0),
                 matched_text: "finden".to_string(),
@@ -597,6 +614,8 @@ mod tests {
 
         client.hide_popup_if_unpinned().expect("hide unpinned");
         client.hide_popup().expect("hide forced");
+        assert!(!client.set_popup_suspended(true).expect("suspend popup"));
+        assert!(client.set_popup_suspended(false).expect("restore popup"));
 
         match client.lookup("schaffen", None).expect("lookup") {
             IpcResponse::LookupResult { entries_json, .. } => {

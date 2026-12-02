@@ -1,4 +1,3 @@
-mod extensions_section;
 mod sections;
 
 use gpui_kit::{
@@ -15,12 +14,10 @@ use gpui_kit::{
 };
 use yomichan_rs::settings::core::SearchResolution;
 
-use crate::extension::ExternalExtensionManifest;
 use crate::service::SharedYomichan;
 use crate::toast::push_toast;
 use crate::ui_config::SharedUiSettings;
 
-use extensions_section::{ExternalExtensionsManager, render_extensions_section};
 use sections::{
     render_header, render_language_section, render_profiles_section, render_storage_section,
     render_toggle_card,
@@ -41,8 +38,8 @@ pub enum SettingsViewEvent {
     Changed,
 }
 
-/// Settings & Extensions page: profiles, language, search resolution, Anki queueing default,
-/// theme, storage info, and external IPC extension launcher.
+/// Settings page: profiles, language, search resolution, Anki queueing default,
+/// theme, and storage diagnostics.
 pub struct SettingsView {
     ycd: SharedYomichan,
     ui_settings: SharedUiSettings,
@@ -52,7 +49,6 @@ pub struct SettingsView {
     active_language: String,
     search_resolution: SearchResolution,
     new_profile_input: Entity<InputState>,
-    ext_mgr: ExternalExtensionsManager,
 }
 
 impl EventEmitter<SettingsViewEvent> for SettingsView {}
@@ -67,8 +63,6 @@ impl SettingsView {
     ) -> Self {
         let new_profile_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New profile name…"));
-        let mut ext_mgr = ExternalExtensionsManager::default();
-        ext_mgr.reload();
 
         let mut view = Self {
             ycd,
@@ -79,7 +73,6 @@ impl SettingsView {
             active_language: "ja".to_string(),
             search_resolution: SearchResolution::Letter,
             new_profile_input,
-            ext_mgr,
         };
         view.sync_from_options();
         view
@@ -101,25 +94,6 @@ impl SettingsView {
         self.search_resolution = guard
             .with_profile(|p| p.options().translation.search_resolution)
             .unwrap_or(SearchResolution::Letter);
-    }
-
-    pub fn reload_manifests(&mut self) {
-        self.ext_mgr.reload();
-    }
-
-    pub(crate) fn toggle_extension(
-        &mut self,
-        manifest: &ExternalExtensionManifest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let msg = self.ext_mgr.toggle(manifest, &self.ipc_addr);
-        if msg.starts_with("Failed") {
-            push_toast(window, cx, Notification::error(msg));
-        } else {
-            push_toast(window, cx, Notification::info(msg));
-        }
-        cx.notify();
     }
 
     fn switch_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -204,9 +178,6 @@ impl Render for SettingsView {
         let bg = cx.theme().background;
         let queue_default = self.ui_settings.queue_notes_by_default();
 
-        self.ext_mgr.prune_exited();
-        let ext_section = render_extensions_section(&self.ext_mgr, cx);
-
         let content = v_flex()
             .w_full()
             .gap_3()
@@ -222,7 +193,6 @@ impl Render for SettingsView {
                 |this, next| this.ui_settings.set_queue_notes_by_default(next),
                 cx,
             ))
-            .child(ext_section)
             .child(render_storage_section(self, cx));
 
         v_flex()

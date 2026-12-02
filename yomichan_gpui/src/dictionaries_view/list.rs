@@ -3,10 +3,15 @@ use gpui_kit::{
     component::{ActiveTheme, Sizable, h_flex, progress::Progress, v_flex},
     div,
 };
+use rapidhash::HashMapExt as _;
+use yomichan_rs::database::DictionarySummary;
 use yomichan_rs::database::dictionary_importer::ImportProgress;
 
+use crate::{DictGroup, FastHashMap};
+
 use super::DictionariesView;
-use super::card::render_dict_card;
+use super::card::{render_dict_card, render_folded_group_card, render_unfolded_group_section};
+use super::groups::TopSlot;
 
 /// Renders the live dictionary import progress card when an import is active.
 pub fn render_import_progress(
@@ -60,7 +65,23 @@ pub fn render_import_progress(
         .into_any_element()
 }
 
-/// Renders the 2-column grid of installed dictionaries or an empty-state notice.
+fn flush_row(list: gpui_kit::Div, pending: &mut Vec<AnyElement>) -> gpui_kit::Div {
+    if pending.is_empty() {
+        return list;
+    }
+    let mut row = h_flex().w_full().gap_3();
+    let single = pending.len() == 1;
+    for el in pending.drain(..) {
+        row = row.child(el);
+    }
+    if single {
+        row = row.child(div().flex_1());
+    }
+    list.child(row)
+}
+
+/// Renders the installed dictionaries and persistent collapsible groups in a
+/// 2-column grid (with unfolded groups spanning full width) or an empty-state notice.
 pub fn render_dict_list(
     view: &DictionariesView,
     cx: &mut Context<DictionariesView>,
@@ -69,34 +90,79 @@ pub fn render_dict_list(
     let border = cx.theme().border;
     let secondary = cx.theme().secondary;
 
-    let mut list = v_flex().w_full().gap_2().pr_3();
+    // 8px padding keeps expanding -6px outer drag outlines unclipped inside the scroll viewport.
+    let mut list = v_flex().w_full().gap_2p5().p_2().pr_3();
     if view.summaries.is_empty() {
-        list = list.child(
-            div()
-                .p_4()
-                .rounded_lg()
-                .border_1()
-                .border_color(border)
-                .bg(secondary)
-                .text_sm()
-                .text_color(muted)
-                .child(
-                    "No dictionaries imported yet. Click 'Import .zip' to add Yomitan dictionaries.",
-                ),
-        );
-    } else {
-        let summaries = view.summaries.clone();
-        for pair in summaries.iter().enumerate().collect::<Vec<_>>().chunks(2) {
-            let mut row = h_flex().w_full().gap_2();
-            for &(idx, summary) in pair {
-                row = row.child(render_dict_card(view, idx, summary, cx));
+        return list
+            .child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(secondary)
+                    .text_sm()
+                    .text_color(muted)
+                    .child(
+                        "No dictionaries imported yet. Click 'Import .zip' to add Yomitan dictionaries.",
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let mut summary_map: FastHashMap<&str, (usize, &DictionarySummary)> =
+        FastHashMap::with_capacity(view.summaries.len());
+    let mut rank_map: FastHashMap<&str, usize> = FastHashMap::with_capacity(view.summaries.len());
+    for (idx, summary) in view.summaries.iter().enumerate() {
+        summary_map.insert(summary.title.as_str(), (idx, summary));
+        rank_map.insert(summary.title.as_str(), idx + 1);
+    }
+
+    let group_map: FastHashMap<&str, (usize, &DictGroup)> = view
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(idx, g)| (g.id.as_str(), (idx, g)))
+        .collect();
+
+    let mut pending_row: Vec<AnyElement> = Vec::with_capacity(2);
+
+    for slot in &view.slots {
+        match slot {
+            TopSlot::Single(title) => {
+                if let Some(&(orig_idx, summary)) = summary_map.get(title.as_str()) {
+                    let rank = rank_map.get(title.as_str()).copied().unwrap_or(orig_idx + 1);
+                    pending_row.push(render_dict_card(view, orig_idx, summary, None, rank, cx));
+                    if pending_row.len() == 2 {
+                        list = flush_row(list, &mut pending_row);
+                    }
+                }
             }
-            if pair.len() == 1 {
-                row = row.child(div().flex_1());
+            TopSlot::Group(gid) => {
+                if let Some(&(group_idx, group)) = group_map.get(gid.as_str()) {
+                    if group.collapsed {
+                        pending_row.push(render_folded_group_card(
+                            view, group_idx, group, &rank_map, cx,
+                        ));
+                        if pending_row.len() == 2 {
+                            list = flush_row(list, &mut pending_row);
+                        }
+                    } else {
+                        list = flush_row(list, &mut pending_row);
+                        list = list.child(render_unfolded_group_section(
+                            view,
+                            group_idx,
+                            group,
+                            &summary_map,
+                            &rank_map,
+                            cx,
+                        ));
+                    }
+                }
             }
-            list = list.child(row);
         }
     }
 
+    list = flush_row(list, &mut pending_row);
     list.into_any_element()
 }

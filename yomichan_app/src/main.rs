@@ -18,8 +18,9 @@ use gpui_kit::{
 use tokio::sync::mpsc as async_mpsc;
 use tracing_subscriber::EnvFilter;
 use yomichan_gpui::{
-    AppShell, PendingNotesDb, PopupCallbacks, PopupController, SharedUiSettings, SharedYomichan,
-    default_db_path, default_drafts_path, default_extensions_dir, default_ui_settings_path,
+    AppShell, PendingNotesDb, PopupCallbacks, PopupController, SharedExtensionsManager,
+    SharedUiSettings, SharedYomichan, default_db_path, default_drafts_path, default_extensions_dir,
+    default_ui_settings_path,
 };
 use yomichan_ipc::{IpcServer, default_ipc_addr};
 
@@ -121,14 +122,18 @@ fn main() -> anyhow::Result<()> {
     let ipc_addr = cli.ipc_addr.clone();
 
     let (ui_tx, mut ui_rx) = async_mpsc::unbounded_channel::<HostUiEvent>();
+    let popup = PopupController::new();
 
     let _ipc_server = if !cli.no_ipc {
         let ycd_srv = ycd.clone();
         let drafts_srv = drafts.clone();
         let ui_tx_srv = ui_tx.clone();
+        let popup_active = popup.active_flag();
         match IpcServer::start(
             &ipc_addr,
-            Arc::new(move |req| handle_ipc_request(req, &ycd_srv, &drafts_srv, &ui_tx_srv)),
+            Arc::new(move |req| {
+                handle_ipc_request(req, &ycd_srv, &drafts_srv, &ui_tx_srv, &popup_active)
+            }),
         ) {
             Ok(srv) => Some(srv),
             Err(err) => {
@@ -141,7 +146,9 @@ fn main() -> anyhow::Result<()> {
     };
 
     let main_window_slot: MainWindowSlot = Rc::new(RefCell::new(None));
-    let popup = PopupController::new();
+    let ext_mgr = SharedExtensionsManager::new();
+    ext_mgr.auto_start_all(&ipc_addr);
+    let ext_mgr_app = ext_mgr.clone();
 
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
 
@@ -173,6 +180,7 @@ fn main() -> anyhow::Result<()> {
         cx.set_global(ycd.clone());
         cx.set_global(drafts.clone());
         cx.set_global(ui_settings.clone());
+        cx.set_global(ext_mgr_app.clone());
 
         {
             let main_slot = main_window_slot.clone();
@@ -306,6 +314,16 @@ fn main() -> anyhow::Result<()> {
                                 popup_loop.hide(force, cx);
                             });
                         }
+                        HostUiEvent::SuspendPopup => {
+                            let _ = cx.update(|cx| {
+                                popup_loop.suspend(cx);
+                            });
+                        }
+                        HostUiEvent::RestorePopup => {
+                            let _ = cx.update(|cx| {
+                                popup_loop.restore(cx);
+                            });
+                        }
                         HostUiEvent::ShowPopup {
                             outcome,
                             sentence,
@@ -334,5 +352,6 @@ fn main() -> anyhow::Result<()> {
         .detach();
     });
 
+    ext_mgr.stop_all();
     Ok(())
 }

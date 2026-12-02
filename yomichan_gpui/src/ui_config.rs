@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +13,17 @@ fn default_true() -> bool {
     true
 }
 
+/// A purely visual dictionary group persisted in `ui_settings.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default = "default_true")]
+    pub collapsed: bool,
+}
+
 /// Persisted UI preferences stored outside the core `yomichan_rs` database.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSettings {
@@ -19,12 +31,16 @@ pub struct UiSettings {
     /// manually from the Anki tab. When `false`, pushes directly to AnkiConnect.
     #[serde(default = "default_true")]
     pub queue_notes_by_default: bool,
+    /// Visual dictionary groups keyed by profile name.
+    #[serde(default)]
+    pub dictionary_groups: BTreeMap<String, Vec<DictGroup>>,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
             queue_notes_by_default: true,
+            dictionary_groups: BTreeMap::new(),
         }
     }
 }
@@ -67,27 +83,54 @@ impl SharedUiSettings {
         Ok(())
     }
 
+    fn update(&self, f: impl FnOnce(&mut UiSettings)) {
+        let mut next = (**self.inner.load()).clone();
+        f(&mut next);
+        self.inner.store(Arc::new(next));
+        if let Err(err) = self.save() {
+            tracing::warn!("Failed to persist ui_settings.toml: {err}");
+        }
+    }
+
     pub fn queue_notes_by_default(&self) -> bool {
         self.inner.load().queue_notes_by_default
     }
 
     pub fn set_queue_notes_by_default(&self, val: bool) {
+        self.update(|s| s.queue_notes_by_default = val);
+    }
+
+    /// Returns the visual dictionary groups configured for `profile`.
+    pub fn dictionary_groups(&self, profile: &str) -> Vec<DictGroup> {
         self.inner
-            .store(Arc::new(UiSettings { queue_notes_by_default: val }));
-        if let Err(err) = self.save() {
-            tracing::warn!("Failed to persist ui_settings.toml: {err}");
-        }
+            .load()
+            .dictionary_groups
+            .get(profile)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Replaces and persists the visual dictionary groups for `profile`.
+    pub fn set_dictionary_groups(&self, profile: &str, groups: Vec<DictGroup>) {
+        self.update(|s| {
+            if groups.is_empty() {
+                s.dictionary_groups.remove(profile);
+            } else {
+                s.dictionary_groups.insert(profile.to_string(), groups);
+            }
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SharedUiSettings, UiSettings};
+    use super::{DictGroup, SharedUiSettings, UiSettings};
 
     #[test]
     fn defaults_to_queueing_notes_and_roundtrips_toml() {
         let defaults = UiSettings::default();
         assert!(defaults.queue_notes_by_default);
+        assert!(defaults.dictionary_groups.is_empty());
 
         let dir = std::env::temp_dir().join(format!(
             "yomichan_ui_cfg_test_{}",
@@ -104,5 +147,47 @@ mod tests {
         assert!(!reloaded.queue_notes_by_default());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictionary_groups_roundtrip_and_survive_queue_toggle() {
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_ui_cfg_groups_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("ui_settings.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = SharedUiSettings::load_or_default(&path);
+        let groups = vec![
+            DictGroup {
+                id: "group-1".to_string(),
+                name: "Bilingual".to_string(),
+                members: vec!["JMdict".to_string(), "Jitendex".to_string()],
+                collapsed: true,
+            },
+            DictGroup {
+                id: "group-2".to_string(),
+                name: "Monolingual".to_string(),
+                members: vec!["大辞林".to_string()],
+                collapsed: false,
+            },
+        ];
+        store.set_dictionary_groups("Default", groups.clone());
+        store.set_queue_notes_by_default(false);
+
+        let reloaded = SharedUiSettings::load_or_default(&path);
+        assert!(!reloaded.queue_notes_by_default());
+        assert_eq!(reloaded.dictionary_groups("Default"), groups);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_toml_without_dictionary_groups_deserializes_cleanly() {
+        let parsed: UiSettings =
+            toml::from_str("queue_notes_by_default = false\n").expect("parse legacy toml");
+        assert!(!parsed.queue_notes_by_default);
+        assert!(parsed.dictionary_groups.is_empty());
     }
 }

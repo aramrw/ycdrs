@@ -11,6 +11,7 @@ pub mod css;
 pub mod dictionaries_view;
 pub mod drafts;
 pub mod extension;
+pub mod extensions_view;
 pub mod glossary;
 pub mod hover_text;
 pub mod html;
@@ -30,8 +31,10 @@ pub use drafts::{
     default_extensions_dir,
 };
 pub use extension::{
-    ExternalExtensionManifest, HostContext, YomichanPageExtension, load_external_manifests,
+    ExtensionAction, ExtensionMode, ExternalExtensionManifest, HostContext, YomichanPageExtension,
+    install_extension_from_path, load_external_manifests, save_external_manifest,
 };
+pub use extensions_view::{ExtensionsView, ExtensionsViewEvent, SharedExtensionsManager};
 pub use hover_text::{HoverText, char_range_at};
 pub use lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
 pub use popup_view::{
@@ -45,4 +48,4 @@ pub use service::{
 };
 pub use settings_view::{SettingsView, SettingsViewEvent};
 pub use shell::AppShell;
-pub use ui_config::{SharedUiSettings, UiSettings, default_ui_settings_path};
+pub use ui_config::{DictGroup, SharedUiSettings, UiSettings, default_ui_settings_path};

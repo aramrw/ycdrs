@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity,
@@ -67,6 +69,7 @@ pub struct DictionaryPopupView {
     focus_handle: FocusHandle,
     pinned: bool,
     anki_check_gen: u64,
+    active_flag: Option<Arc<AtomicBool>>,
     _sub: gpui_kit::Subscription,
 }
 
@@ -253,7 +256,11 @@ impl DictionaryPopupView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && window.focused(cx).is_none() {
+            let active = window.is_window_active();
+            if let Some(flag) = &this.active_flag {
+                flag.store(active, Ordering::Relaxed);
+            }
+            if active && window.focused(cx).is_none() {
                 window.focus(&this.focus_handle, cx);
             }
         })
@@ -268,6 +275,7 @@ impl DictionaryPopupView {
             focus_handle,
             pinned: false,
             anki_check_gen: 0,
+            active_flag: None,
             _sub: sub,
         }
     }
@@ -299,6 +307,24 @@ impl DictionaryPopupView {
 
     pub fn is_pinned(&self) -> bool {
         self.pinned
+    }
+
+    pub fn set_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if self.pinned != pinned {
+            self.pinned = pinned;
+            cx.notify();
+        }
+    }
+
+    pub fn set_active_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.active_flag = Some(flag);
+    }
+
+    pub fn current_snapshot(&self, cx: &App) -> Option<(LookupOutcome, Option<String>, bool)> {
+        let rv = self.results_view.read(cx);
+        let outcome = rv.current()?.clone();
+        let sentence = rv.current_sentence().map(ToOwned::to_owned);
+        Some((outcome, sentence, self.pinned))
     }
 
     pub fn current_query(&self, cx: &App) -> Option<String> {
@@ -522,11 +548,25 @@ pub fn popup_bounds_for_anchor(
     }
 }
 
+#[derive(Clone)]
+struct SuspendedPopup {
+    ycd: SharedYomichan,
+    drafts: PendingNotesDb,
+    ui_settings: SharedUiSettings,
+    callbacks: PopupCallbacks,
+    outcome: LookupOutcome,
+    sentence: Option<String>,
+    pinned: bool,
+    bounds: WindowBounds,
+}
+
 /// Shared handle managing the lifecycle and positioning of a single floating
 /// [`DictionaryPopupView`] window.
 #[derive(Clone, Default)]
 pub struct PopupController {
     slot: Rc<RefCell<Option<(AnyWindowHandle, Entity<DictionaryPopupView>)>>>,
+    suspended: Rc<RefCell<Option<SuspendedPopup>>>,
+    active_flag: Arc<AtomicBool>,
 }
 
 impl PopupController {
@@ -538,10 +578,15 @@ impl PopupController {
         self.slot.borrow().is_some()
     }
 
+    pub fn active_flag(&self) -> Arc<AtomicBool> {
+        self.active_flag.clone()
+    }
+
     pub fn on_window_closed(&self, closed_id: WindowId) {
         if let Ok(mut guard) = self.slot.try_borrow_mut() {
             if guard.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
                 *guard = None;
+                self.active_flag.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -558,6 +603,7 @@ impl PopupController {
         anchor: Option<PopupAnchor>,
         cx: &mut App,
     ) {
+        *self.suspended.borrow_mut() = None;
         let bounds =
             popup_bounds_for_anchor(anchor, DEFAULT_POPUP_WIDTH, DEFAULT_POPUP_HEIGHT, cx);
         let existing = self.slot.borrow().clone();
@@ -588,6 +634,32 @@ impl PopupController {
             }
         }
 
+        self.open_window_at(
+            ycd,
+            drafts,
+            ui_settings,
+            callbacks,
+            outcome,
+            sentence,
+            false,
+            WindowBounds::Windowed(bounds),
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_window_at(
+        &self,
+        ycd: &SharedYomichan,
+        drafts: &PendingNotesDb,
+        ui_settings: &SharedUiSettings,
+        callbacks: &PopupCallbacks,
+        outcome: LookupOutcome,
+        sentence: Option<String>,
+        pinned: bool,
+        window_bounds: WindowBounds,
+        cx: &mut App,
+    ) {
         let opts = WindowOptions {
             kind: WindowKind::PopUp,
             focus: false,
@@ -596,7 +668,7 @@ impl PopupController {
             titlebar: None,
             is_movable: true,
             is_resizable: true,
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds),
             ..Default::default()
         };
 
@@ -604,11 +676,14 @@ impl PopupController {
         let drafts_p = drafts.clone();
         let ui_p = ui_settings.clone();
         let callbacks_p = callbacks.clone();
+        let flag = self.active_flag.clone();
         if let Ok((handle, view)) = gpui_kit::open_window(opts, cx, move |window, cx| {
             cx.new(|cx| {
                 let mut v =
                     DictionaryPopupView::new(ycd_p, drafts_p, ui_p, callbacks_p, window, cx);
+                v.set_active_flag(flag);
                 v.set_result(outcome, sentence, cx);
+                v.set_pinned(pinned, cx);
                 v
             })
         }) {
@@ -627,12 +702,78 @@ impl PopupController {
                 return;
             }
         }
+        *self.suspended.borrow_mut() = None;
+        self.active_flag.store(false, Ordering::Relaxed);
         let popup = self.slot.borrow_mut().take();
         if let Some((handle, _)) = popup {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
         }
+    }
+
+    /// Temporarily hides the floating popup while preserving its state and bounds,
+    /// unless the user is currently interacting with it.
+    pub fn suspend(&self, cx: &mut App) {
+        if self.active_flag.load(Ordering::Relaxed) {
+            return;
+        }
+        let existing = self.slot.borrow().clone();
+        let Some((handle, view)) = existing else {
+            return;
+        };
+
+        let mut should_suspend = false;
+        let mut captured: Option<SuspendedPopup> = None;
+        let _ = handle.update(cx, |_, window, cx| {
+            if window.is_window_active() {
+                self.active_flag.store(true, Ordering::Relaxed);
+                return;
+            }
+            should_suspend = true;
+            let bounds = window.window_bounds();
+            let view_ref = view.read(cx);
+            if let Some((outcome, sentence, pinned)) = view_ref.current_snapshot(cx) {
+                captured = Some(SuspendedPopup {
+                    ycd: view_ref.ycd.clone(),
+                    drafts: view_ref.drafts.clone(),
+                    ui_settings: view_ref.ui_settings.clone(),
+                    callbacks: view_ref.callbacks.clone(),
+                    outcome,
+                    sentence,
+                    pinned,
+                    bounds,
+                });
+            }
+            window.remove_window();
+        });
+
+        if should_suspend {
+            self.slot.borrow_mut().take();
+            self.active_flag.store(false, Ordering::Relaxed);
+            *self.suspended.borrow_mut() = captured;
+        }
+    }
+
+    /// Restores a previously suspended floating popup at its saved bounds and state.
+    pub fn restore(&self, cx: &mut App) {
+        let Some(saved) = self.suspended.borrow_mut().take() else {
+            return;
+        };
+        if self.slot.borrow().is_some() {
+            return;
+        }
+        self.open_window_at(
+            &saved.ycd,
+            &saved.drafts,
+            &saved.ui_settings,
+            &saved.callbacks,
+            saved.outcome,
+            saved.sentence,
+            saved.pinned,
+            saved.bounds,
+            cx,
+        );
     }
 
     pub fn set_anki_status(&self, entry_idx: usize, status: String, cx: &mut App) {

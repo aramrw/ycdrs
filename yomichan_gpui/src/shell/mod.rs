@@ -17,6 +17,7 @@ use crate::anki_view::{AnkiView, AnkiViewEvent};
 use crate::dictionaries_view::{DictionariesView, DictionariesViewEvent};
 use crate::drafts::PendingNotesDb;
 use crate::extension::{HostContext, YomichanPageExtension};
+use crate::extensions_view::{ExtensionsView, ExtensionsViewEvent, SharedExtensionsManager};
 use crate::popup_view::{PopupCallbacks, PopupController};
 use crate::search_view::{SearchView, SearchViewEvent};
 use crate::service::SharedYomichan;
@@ -30,6 +31,7 @@ pub enum ActivePage {
     Search,
     Dictionaries,
     Anki,
+    Extensions,
     Settings,
     Extension(String),
 }
@@ -50,9 +52,12 @@ pub struct AppShell {
     anki_connected: Option<bool>,
     pub(super) cached_dict_count: usize,
     pub(super) cached_draft_count: usize,
+    pub(super) cached_ext_running_count: usize,
+    ext_mgr: SharedExtensionsManager,
     search_view: Entity<SearchView>,
     dictionaries_view: Entity<DictionariesView>,
     anki_view: Entity<AnkiView>,
+    extensions_view: Entity<ExtensionsView>,
     settings_view: Entity<SettingsView>,
     extensions: Vec<RegisteredExtension>,
     extension_index: FastHashMap<String, usize>,
@@ -71,13 +76,21 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let ext_mgr = cx
+            .try_global::<SharedExtensionsManager>()
+            .cloned()
+            .unwrap_or_else(SharedExtensionsManager::new);
         let search_view = cx.new(|cx| {
             SearchView::new(ycd.clone(), window, cx)
                 .with_drafts(drafts_db.clone(), cx)
                 .with_ui_settings(ui_settings.clone(), cx)
         });
-        let dictionaries_view = cx.new(|cx| DictionariesView::new(ycd.clone(), window, cx));
+        let dictionaries_view = cx.new(|cx| {
+            DictionariesView::new(ycd.clone(), window, cx).with_ui_settings(ui_settings.clone())
+        });
         let anki_view = cx.new(|cx| AnkiView::new(ycd.clone(), drafts_db.clone(), window, cx));
+        let extensions_view =
+            cx.new(|cx| ExtensionsView::new(ext_mgr.clone(), ipc_addr.clone(), cx));
         let settings_view = cx.new(|cx| {
             SettingsView::new(ycd.clone(), ui_settings.clone(), ipc_addr.clone(), window, cx)
         });
@@ -129,6 +142,13 @@ impl AppShell {
             }
         });
 
+        let extensions_sub = cx.subscribe(&extensions_view, |this, _, ev, cx| match ev {
+            ExtensionsViewEvent::Changed => {
+                this.refresh_sidebar_counts();
+                cx.notify();
+            }
+        });
+
         let shell_weak = cx.entity().downgrade();
         let shell_weak_drafts = shell_weak.clone();
         let popup_callbacks = PopupCallbacks {
@@ -173,13 +193,16 @@ impl AppShell {
             anki_connected: None,
             cached_dict_count: 0,
             cached_draft_count: 0,
+            cached_ext_running_count: 0,
+            ext_mgr,
             search_view,
             dictionaries_view,
             anki_view,
+            extensions_view,
             settings_view,
             extensions: registered,
             extension_index,
-            _subscriptions: vec![dicts_sub, settings_sub, search_sub, anki_sub],
+            _subscriptions: vec![dicts_sub, settings_sub, search_sub, anki_sub, extensions_sub],
         };
         shell.refresh_sidebar_counts();
         shell
@@ -189,6 +212,7 @@ impl AppShell {
         let active_profile = self.ycd.active_profile_name();
         self.cached_draft_count = self.drafts_db.count_for_profile(&active_profile);
         self.cached_dict_count = self.ycd.0.read().dictionary_count().unwrap_or(0);
+        self.cached_ext_running_count = self.ext_mgr.running_count();
     }
 
     /// Switches to the Search page and executes `query` immediately.
@@ -260,10 +284,13 @@ impl AppShell {
                     cx.notify();
                 });
             }
+            ActivePage::Extensions => {
+                self.extensions_view.update(cx, |v, cx| v.reload(cx));
+                self.refresh_sidebar_counts();
+            }
             ActivePage::Settings => {
                 self.settings_view.update(cx, |v, cx| {
                     v.sync_from_options();
-                    v.reload_manifests();
                     cx.notify();
                 });
             }
@@ -283,6 +310,7 @@ impl Render for AppShell {
             ActivePage::Search => self.search_view.clone().into_any_element(),
             ActivePage::Dictionaries => self.dictionaries_view.clone().into_any_element(),
             ActivePage::Anki => self.anki_view.clone().into_any_element(),
+            ActivePage::Extensions => self.extensions_view.clone().into_any_element(),
             ActivePage::Settings => self.settings_view.clone().into_any_element(),
             ActivePage::Extension(id) => {
                 if let Some(&idx) = self.extension_index.get(id) {

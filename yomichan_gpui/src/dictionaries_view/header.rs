@@ -47,11 +47,19 @@ pub fn render_header(view: &DictionariesView, cx: &mut Context<DictionariesView>
                                 .child("Dictionaries"),
                         )
                         .child(div().text_xs().text_color(muted).child(SharedString::from(
-                            format!(
-                                "{enabled_count} enabled / {} installed · Profile: {}",
-                                view.summaries.len(),
-                                view.active_profile
-                            ),
+                            if view.summaries.is_empty() {
+                                format!(
+                                    "{enabled_count} enabled / {} installed · Profile: {}",
+                                    view.summaries.len(),
+                                    view.active_profile
+                                )
+                            } else {
+                                format!(
+                                    "{enabled_count} enabled / {} installed · Profile: {} · Drag to reorder, hold over card to group",
+                                    view.summaries.len(),
+                                    view.active_profile
+                                )
+                            },
                         ))),
                 ),
         )
