@@ -1,6 +1,6 @@
 # ycdrs
 
-A pure-Rust, GPU-accelerated ([`GPUI`](https://www.gpui.rs/)) dictionary app built on [`yomichan_rs`](https://github.com/aramrw/yomichan_rs). It is a lightweight, Yomitan-style lookup host with Anki mining, and it can be extended by other programs over local IPC.
+A pure-Rust, GPU-accelerated ([`GPUI`](https://www.gpui.rs/)) dictionary app built on [`yomichan_rs`](https://github.com/aramrw/yomichan_rs), and it can be extended by other programs over local IPC.
 
 <img src="assets/search.png" height="60%" width="60%"></img> 
 
