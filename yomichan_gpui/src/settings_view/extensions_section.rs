@@ -1,6 +1,7 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+
+use crate::FastHashMap;
 
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
@@ -25,7 +26,7 @@ use super::SettingsView;
 #[derive(Default)]
 pub struct ExternalExtensionsManager {
     pub manifests: Vec<(PathBuf, ExternalExtensionManifest)>,
-    pub running_procs: HashMap<String, Child>,
+    pub running_procs: FastHashMap<String, Child>,
 }
 
 impl Drop for ExternalExtensionsManager {

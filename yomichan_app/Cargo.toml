@@ -17,6 +17,7 @@ yomichan_ipc = { path = "../yomichan_ipc" }
 yomichan_rs = { path = "../../yomichan_rs", features = ["anki"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+mimalloc = "0.1"
 tokio = { version = "1", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

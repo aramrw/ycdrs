@@ -1,20 +1,28 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use gpui_kit::Global;
 use parking_lot::RwLock;
+use rapidhash::HashMapExt as _;
 use yomichan_rs::settings::core::SearchResolution;
 use yomichan_rs::{SearchSegment, TermDictionaryEntry, Yomichan};
 
-use crate::css::{Stylesheet, parse_stylesheet};
+use crate::FastHashMap;
+use crate::css::{DomNode, Stylesheet, parse_html, parse_stylesheet};
 
 /// Maximum number of characters sliced from the hovered cursor position for scanning.
 const MAX_SCAN_CHARS: usize = 48;
 
+/// Compiled dictionary stylesheet map keyed by dictionary title.
+pub type StylesheetMap = FastHashMap<String, Arc<Stylesheet>>;
+
 /// Thread-safe handle to a [`Yomichan`] engine instance registered as a GPUI global.
 #[derive(Clone)]
-pub struct SharedYomichan(pub Arc<RwLock<Yomichan>>);
+pub struct SharedYomichan(
+    pub Arc<RwLock<Yomichan>>,
+    Arc<ArcSwapOption<StylesheetMap>>,
+);
 
 impl Global for SharedYomichan {}
 
@@ -22,12 +30,18 @@ impl SharedYomichan {
     /// Opens or initializes a `.ycd` database at `path`.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let ycd = Yomichan::new(path)?;
-        Ok(Self(Arc::new(RwLock::new(ycd))))
+        Ok(Self(
+            Arc::new(RwLock::new(ycd)),
+            Arc::new(ArcSwapOption::empty()),
+        ))
     }
 
     /// Wraps an existing [`Yomichan`] instance.
     pub fn from_yomichan(ycd: Yomichan) -> Self {
-        Self(Arc::new(RwLock::new(ycd)))
+        Self(
+            Arc::new(RwLock::new(ycd)),
+            Arc::new(ArcSwapOption::empty()),
+        )
     }
 
     /// Returns the name of the currently active profile (falling back to `"Default"`).
@@ -41,13 +55,25 @@ impl SharedYomichan {
             .unwrap_or_else(|| crate::drafts::DEFAULT_PROFILE.to_string())
     }
 
-    /// Loads and compiles every dictionary's `styles.css` from the database into [`Stylesheet`]s.
-    pub fn load_compiled_stylesheets(&self) -> HashMap<String, Arc<Stylesheet>> {
+    /// Loads and compiles every dictionary's `styles.css` from the database into [`Stylesheet`]s,
+    /// returning a cached lock-free snapshot until [`Self::invalidate_stylesheets`] is called.
+    pub fn load_compiled_stylesheets(&self) -> Arc<StylesheetMap> {
+        if let Some(cached) = self.1.load_full() {
+            return cached;
+        }
         let raw_styles = self.0.read().dictionary_styles().unwrap_or_default();
-        raw_styles
-            .into_iter()
-            .map(|(title, raw_css)| (title, Arc::new(parse_stylesheet(&raw_css))))
-            .collect()
+        let mut compiled = StylesheetMap::with_capacity(raw_styles.len());
+        for (title, raw_css) in raw_styles {
+            compiled.insert(title, Arc::new(parse_stylesheet(&raw_css)));
+        }
+        let compiled = Arc::new(compiled);
+        self.1.store(Some(Arc::clone(&compiled)));
+        compiled
+    }
+
+    /// Invalidates the compiled stylesheet cache (call after importing or removing dictionaries).
+    pub fn invalidate_stylesheets(&self) {
+        self.1.store(None);
     }
 }
 
@@ -59,6 +85,37 @@ pub struct LookupOutcome {
     pub matched_byte_len: usize,
     pub entries: Vec<TermDictionaryEntry>,
     pub segments: Vec<SearchSegment>,
+    /// Pre-parsed glossary DOM trees indexed as `[entry_idx][def_idx][group_idx]`.
+    pub parsed_doms: Option<Arc<Vec<Vec<Vec<Vec<DomNode>>>>>>,
+}
+
+/// Pre-parses glossary HTML fragments for a slice of [`TermDictionaryEntry`] items.
+pub fn parse_outcome_doms(
+    entries: &[TermDictionaryEntry],
+) -> Arc<Vec<Vec<Vec<Vec<DomNode>>>>> {
+    let parsed = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .definitions
+                .iter()
+                .map(|def| {
+                    def.entries
+                        .iter()
+                        .map(|group| {
+                            let raw = group.as_html();
+                            if raw.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                parse_html(raw)
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    Arc::new(parsed)
 }
 
 impl LookupOutcome {
@@ -113,12 +170,15 @@ pub fn lookup_text(ycd: &SharedYomichan, text: &str) -> anyhow::Result<LookupOut
         _ => (String::new(), 0, Vec::new()),
     };
 
+    let parsed_doms = (!entries.is_empty()).then(|| parse_outcome_doms(&entries));
+
     Ok(LookupOutcome {
         query: trimmed.to_string(),
         matched_text,
         matched_byte_len,
         entries,
         segments: result.segments,
+        parsed_doms,
     })
 }
 
@@ -211,6 +271,8 @@ pub fn lookup_at_byte_offset(
         _ => (String::new(), 0, Vec::new()),
     };
 
+    let parsed_doms = (!entries.is_empty()).then(|| parse_outcome_doms(&entries));
+
     Ok(Some((
         char_start,
         LookupOutcome {
@@ -219,6 +281,7 @@ pub fn lookup_at_byte_offset(
             matched_byte_len,
             entries,
             segments: Vec::new(),
+            parsed_doms,
         },
     )))
 }

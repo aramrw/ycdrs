@@ -1,12 +1,11 @@
 pub mod badges;
 mod entry_card;
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, App, Context, EventEmitter, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
@@ -17,14 +16,14 @@ use gpui_kit::{
     },
     div, px,
 };
+use rapidhash::{HashMapExt as _, HashSetExt as _};
 use yomichan_rs::TermDictionaryEntry;
 
-use crate::css::{DomNode, Stylesheet, parse_html};
-use crate::glossary::{OnGlossaryLinkClick, OnToggleDetail};
-use crate::service::{LookupOutcome, SharedYomichan};
+use crate::service::{LookupOutcome, SharedYomichan, StylesheetMap, parse_outcome_doms};
+use crate::{FastHashMap, FastHashSet};
 
 use badges::count_tag;
-use entry_card::render_entry_card;
+use entry_card::EntryCardView;
 
 /// Action mode requested when mining/saving a dictionary entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,40 +51,7 @@ pub enum LookupResultsEvent {
 
 struct HistoryEntry {
     outcome: LookupOutcome,
-    /// Pre-parsed glossary DOM trees indexed as `[entry_idx][def_idx][group_idx]`.
-    parsed_doms: Vec<Vec<Vec<Vec<DomNode>>>>,
-}
-
-impl HistoryEntry {
-    fn from_outcome(outcome: LookupOutcome) -> Self {
-        let parsed_doms = outcome
-            .entries
-            .iter()
-            .map(|entry| {
-                entry
-                    .definitions
-                    .iter()
-                    .map(|def| {
-                        def.entries
-                            .iter()
-                            .map(|group| {
-                                let raw = group.as_html();
-                                if raw.trim().is_empty() {
-                                    Vec::new()
-                                } else {
-                                    parse_html(raw)
-                                }
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect();
-        Self {
-            outcome,
-            parsed_doms,
-        }
-    }
+    cards: Vec<Entity<EntryCardView>>,
 }
 
 /// Pure-GPUI dictionary entry viewer with Monokakido-style recursive lookup history,
@@ -93,94 +59,158 @@ impl HistoryEntry {
 pub struct LookupResultsView {
     history: Vec<HistoryEntry>,
     sentence_context: Option<String>,
-    anki_status: HashMap<usize, String>,
-    existing_anki_terms: HashSet<String>,
-    drafted_terms: HashSet<String>,
-    expanded_details: HashSet<String>,
-    stylesheets: HashMap<String, Arc<Stylesheet>>,
-    checked_dicts: HashSet<String>,
+    anki_status: FastHashMap<usize, String>,
+    existing_anki_terms: FastHashSet<String>,
+    drafted_terms: Arc<FastHashSet<String>>,
+    stylesheets: Arc<StylesheetMap>,
     queue_notes_by_default: bool,
     plain_text_mode: bool,
+    next_card_gen: u64,
 }
 
 impl EventEmitter<LookupResultsEvent> for LookupResultsView {}
 
 impl LookupResultsView {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let stylesheets = cx
             .try_global::<SharedYomichan>()
             .map(|ycd| ycd.load_compiled_stylesheets())
             .unwrap_or_default();
-        let checked_dicts = stylesheets.keys().cloned().collect();
+        Self::new_with_stylesheets(stylesheets, window, cx)
+    }
 
+    pub fn new_with_stylesheets(
+        stylesheets: Arc<StylesheetMap>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             history: Vec::new(),
             sentence_context: None,
-            anki_status: HashMap::new(),
-            existing_anki_terms: HashSet::new(),
-            drafted_terms: HashSet::new(),
-            expanded_details: HashSet::new(),
+            anki_status: FastHashMap::new(),
+            existing_anki_terms: FastHashSet::new(),
+            drafted_terms: Arc::new(FastHashSet::new()),
             stylesheets,
-            checked_dicts,
             queue_notes_by_default: true,
             plain_text_mode: false,
+            next_card_gen: 1,
         }
     }
 
     /// Updates the compiled per-dictionary CSS stylesheets used when rendering definitions.
     pub fn set_stylesheets(
         &mut self,
-        stylesheets: HashMap<String, Arc<Stylesheet>>,
+        stylesheets: Arc<StylesheetMap>,
         cx: &mut Context<Self>,
     ) {
-        self.checked_dicts = stylesheets.keys().cloned().collect();
-        self.stylesheets = stylesheets;
-        cx.notify();
-    }
-
-    fn ensure_stylesheets_for_outcome(&mut self, outcome: &LookupOutcome, cx: &App) {
-        let missing = outcome.entries.iter().any(|entry| {
-            entry
-                .definitions
-                .iter()
-                .any(|def| !self.checked_dicts.contains(&def.dictionary))
-        });
-        if !missing {
+        if Arc::ptr_eq(&self.stylesheets, &stylesheets) {
             return;
         }
-
-        if let Some(ycd) = cx.try_global::<SharedYomichan>() {
-            let loaded = ycd.load_compiled_stylesheets();
-            for (k, v) in loaded {
-                self.checked_dicts.insert(k.clone());
-                self.stylesheets.insert(k, v);
+        self.stylesheets = stylesheets;
+        if let Some(current) = self.history.last() {
+            for card in &current.cards {
+                let s = Arc::clone(&self.stylesheets);
+                card.update(cx, |c, cx| c.set_stylesheets(s, cx));
             }
         }
-        for entry in &outcome.entries {
-            for def in &entry.definitions {
-                self.checked_dicts.insert(def.dictionary.clone());
+    }
+
+    fn ensure_stylesheets_synced(&mut self, cx: &mut Context<Self>) {
+        if let Some(ycd) = cx.try_global::<SharedYomichan>() {
+            let latest = ycd.load_compiled_stylesheets();
+            if !Arc::ptr_eq(&self.stylesheets, &latest) {
+                self.stylesheets = latest;
             }
+        }
+    }
+
+    fn build_history_entry(
+        &mut self,
+        outcome: LookupOutcome,
+        history_depth: usize,
+        cx: &mut Context<Self>,
+    ) -> HistoryEntry {
+        let parsed_doms = outcome
+            .parsed_doms
+            .clone()
+            .unwrap_or_else(|| parse_outcome_doms(&outcome.entries));
+        let parent = cx.weak_entity();
+        let mut cards = Vec::with_capacity(outcome.entries.len());
+        for (entry_idx, entry) in outcome.entries.iter().enumerate() {
+            let card_gen = self.next_card_gen;
+            self.next_card_gen = self.next_card_gen.wrapping_add(1);
+            let card = cx.new(|_| {
+                EntryCardView::new(
+                    card_gen,
+                    entry_idx,
+                    history_depth,
+                    entry.clone(),
+                    Arc::clone(&parsed_doms),
+                    Arc::clone(&self.stylesheets),
+                    self.plain_text_mode,
+                    self.queue_notes_by_default,
+                    None,
+                    &self.existing_anki_terms,
+                    &self.drafted_terms,
+                    parent.clone(),
+                )
+            });
+            cards.push(card);
+        }
+        HistoryEntry { outcome, cards }
+    }
+
+    fn sync_current_cards_state(&self, cx: &mut Context<Self>) {
+        let Some(current) = self.history.last() else {
+            return;
+        };
+        for (idx, card) in current.cards.iter().enumerate() {
+            let status = self.anki_status.get(&idx).cloned();
+            let s = Arc::clone(&self.stylesheets);
+            let plain = self.plain_text_mode;
+            let queue = self.queue_notes_by_default;
+            let existing = &self.existing_anki_terms;
+            let drafted = &self.drafted_terms;
+            card.update(cx, |c, cx| {
+                c.set_stylesheets(s, cx);
+                c.set_plain_text_mode(plain, cx);
+                c.set_queue_notes_by_default(queue, cx);
+                c.set_anki_status(status, cx);
+                c.sync_existing_anki_terms(existing, cx);
+                c.sync_drafted_terms(drafted, cx);
+            });
         }
     }
 
     pub fn set_queue_notes_by_default(&mut self, val: bool, cx: &mut Context<Self>) {
         if self.queue_notes_by_default != val {
             self.queue_notes_by_default = val;
-            cx.notify();
+            if let Some(current) = self.history.last() {
+                for card in &current.cards {
+                    card.update(cx, |c, cx| c.set_queue_notes_by_default(val, cx));
+                }
+            }
         }
     }
 
-    pub fn set_existing_anki_terms(&mut self, terms: HashSet<String>, cx: &mut Context<Self>) {
+    pub fn set_existing_anki_terms(&mut self, terms: FastHashSet<String>, cx: &mut Context<Self>) {
         if self.existing_anki_terms != terms {
             self.existing_anki_terms = terms;
-            cx.notify();
+            if let Some(current) = self.history.last() {
+                for card in &current.cards {
+                    card.update(cx, |c, cx| c.sync_existing_anki_terms(&self.existing_anki_terms, cx));
+                }
+            }
         }
     }
 
     /// Updates the set of terms currently queued in Drafts and clears stale
     /// `"Saved"` / `"Drafted"` status badges for entries removed from Drafts.
-    pub fn set_drafted_terms(&mut self, terms: HashSet<String>, cx: &mut Context<Self>) {
-        let mut changed = self.drafted_terms != terms;
+    pub fn set_drafted_terms(&mut self, terms: Arc<FastHashSet<String>>, cx: &mut Context<Self>) {
+        if Arc::ptr_eq(&self.drafted_terms, &terms) {
+            return;
+        }
+        let mut changed = *self.drafted_terms != *terms;
         self.drafted_terms = terms;
 
         if let Some(entries) = self.history.last().map(|h| &h.outcome.entries) {
@@ -205,7 +235,11 @@ impl LookupResultsView {
         }
 
         if changed {
-            cx.notify();
+            if let Some(current) = self.history.last() {
+                for card in &current.cards {
+                    card.update(cx, |c, cx| c.sync_drafted_terms(&self.drafted_terms, cx));
+                }
+            }
         }
     }
 
@@ -216,13 +250,13 @@ impl LookupResultsView {
         sentence: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.ensure_stylesheets_for_outcome(&outcome, cx);
+        self.ensure_stylesheets_synced(cx);
         self.history.clear();
-        self.history.push(HistoryEntry::from_outcome(outcome));
         self.sentence_context = sentence;
         self.anki_status.clear();
         self.existing_anki_terms.clear();
-        self.expanded_details.clear();
+        let entry = self.build_history_entry(outcome, 1, cx);
+        self.history.push(entry);
         cx.notify();
     }
 
@@ -232,17 +266,17 @@ impl LookupResultsView {
         self.sentence_context = None;
         self.anki_status.clear();
         self.existing_anki_terms.clear();
-        self.expanded_details.clear();
         cx.notify();
     }
 
     /// Pushes a recursive definition-link lookup onto the navigation stack.
     pub fn push_recursive_result(&mut self, outcome: LookupOutcome, cx: &mut Context<Self>) {
-        self.ensure_stylesheets_for_outcome(&outcome, cx);
-        self.history.push(HistoryEntry::from_outcome(outcome));
+        self.ensure_stylesheets_synced(cx);
         self.anki_status.clear();
         self.existing_anki_terms.clear();
-        self.expanded_details.clear();
+        let depth = self.history.len() + 1;
+        let entry = self.build_history_entry(outcome, depth, cx);
+        self.history.push(entry);
         cx.notify();
     }
 
@@ -252,16 +286,9 @@ impl LookupResultsView {
             self.history.pop();
             self.anki_status.clear();
             self.existing_anki_terms.clear();
-            self.expanded_details.clear();
+            self.sync_current_cards_state(cx);
             cx.notify();
         }
-    }
-
-    pub(crate) fn toggle_detail(&mut self, key: String, cx: &mut Context<Self>) {
-        if !self.expanded_details.insert(key.clone()) {
-            self.expanded_details.remove(&key);
-        }
-        cx.notify();
     }
 
     pub(crate) fn emit_mine_entry(
@@ -280,8 +307,7 @@ impl LookupResultsView {
             return;
         };
         if let Some(s) = status {
-            self.anki_status.insert(entry_idx, s.to_string());
-            cx.notify();
+            self.set_anki_status(entry_idx, s.to_string(), cx);
         }
         cx.emit(LookupResultsEvent::MineEntry {
             entry_idx,
@@ -293,8 +319,10 @@ impl LookupResultsView {
 
     /// Updates the Anki mining status badge for a specific entry index in the active view.
     pub fn set_anki_status(&mut self, entry_idx: usize, status: String, cx: &mut Context<Self>) {
-        self.anki_status.insert(entry_idx, status);
-        cx.notify();
+        self.anki_status.insert(entry_idx, status.clone());
+        if let Some(card) = self.history.last().and_then(|h| h.cards.get(entry_idx)) {
+            card.update(cx, |c, cx| c.set_anki_status(Some(status), cx));
+        }
     }
 
     /// Marks `term` as present in Anki immediately after adding a card.
@@ -306,7 +334,13 @@ impl LookupResultsView {
         let mut changed = self.existing_anki_terms.insert(trimmed.to_string());
         changed |= self.existing_anki_terms.insert(trimmed.to_lowercase());
         if changed {
-            cx.notify();
+            if let Some(current) = self.history.last() {
+                for card in &current.cards {
+                    card.update(cx, |c, cx| {
+                        c.sync_existing_anki_terms(&self.existing_anki_terms, cx)
+                    });
+                }
+            }
         }
     }
 
@@ -317,6 +351,12 @@ impl LookupResultsView {
 
     fn toggle_plain_text(&mut self, cx: &mut Context<Self>) {
         self.plain_text_mode = !self.plain_text_mode;
+        let plain = self.plain_text_mode;
+        if let Some(current) = self.history.last() {
+            for card in &current.cards {
+                card.update(cx, |c, cx| c.set_plain_text_mode(plain, cx));
+            }
+        }
         cx.notify();
     }
 
@@ -401,27 +441,9 @@ impl Render for LookupResultsView {
         };
 
         let header = self.render_header(&current.outcome, cx);
-        let history_depth = self.history.len();
-        let plain_text_mode = self.plain_text_mode;
-        let queue_default = self.queue_notes_by_default;
-
-        let link_view_handle = cx.entity().clone();
-        let on_link_click: OnGlossaryLinkClick =
-            Arc::new(move |query, _window, cx: &mut App| {
-                link_view_handle.update(cx, |_, cx| {
-                    cx.emit(LookupResultsEvent::RecursiveLookup(query));
-                });
-            });
-
-        let detail_view_handle = cx.entity().clone();
-        let on_toggle_detail: OnToggleDetail = Arc::new(move |key, _window, cx: &mut App| {
-            detail_view_handle.update(cx, |this, cx| {
-                this.toggle_detail(key, cx);
-            });
-        });
 
         let mut list = v_flex().w_full().gap_2().pr_3();
-        if current.outcome.entries.is_empty() {
+        if current.cards.is_empty() {
             list = list.child(
                 div()
                     .p_3()
@@ -433,25 +455,8 @@ impl Render for LookupResultsView {
                     .child("No dictionary entries found."),
             );
         } else {
-            for (idx, entry) in current.outcome.entries.iter().enumerate() {
-                let status = self.anki_status.get(&idx).map(String::as_str);
-                let parsed_defs = current.parsed_doms.get(idx).map(Vec::as_slice);
-                list = list.child(render_entry_card(
-                    idx,
-                    entry,
-                    parsed_defs,
-                    &self.stylesheets,
-                    history_depth,
-                    plain_text_mode,
-                    queue_default,
-                    status,
-                    &self.existing_anki_terms,
-                    &self.drafted_terms,
-                    &self.expanded_details,
-                    &on_link_click,
-                    &on_toggle_detail,
-                    cx,
-                ));
+            for card in &current.cards {
+                list = list.child(card.clone());
             }
         }
 

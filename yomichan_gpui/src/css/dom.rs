@@ -1,5 +1,7 @@
 //! Pure-Rust lightweight HTML DOM parser for Yomitan glossary definitions.
 
+use crate::css::parser::{Declaration, parse_inline_declarations};
+
 /// A node in a parsed HTML glossary fragment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomNode {
@@ -12,6 +14,7 @@ pub enum DomNode {
 pub struct ElementNode {
     pub tag: String,
     pub attrs: Vec<(String, String)>,
+    pub inline_decls: Vec<Declaration>,
     pub children: Vec<DomNode>,
 }
 
@@ -147,10 +150,16 @@ pub fn parse_html(input: &str) -> Vec<DomNode> {
         let tag_name = core[..name_end].to_ascii_lowercase();
         let attr_str = &core[name_end..];
         let attrs = parse_attrs(attr_str);
+        let inline_decls = attrs
+            .iter()
+            .find(|(k, _)| k == "style")
+            .map(|(_, v)| parse_inline_declarations(v))
+            .unwrap_or_default();
 
         let elem = ElementNode {
             tag: tag_name.clone(),
             attrs,
+            inline_decls,
             children: Vec::new(),
         };
 

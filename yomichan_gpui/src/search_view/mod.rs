@@ -2,7 +2,7 @@ mod header;
 mod mining;
 mod segments;
 
-use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
@@ -16,7 +16,10 @@ use gpui_kit::{
     },
     px,
 };
+use rapidhash::HashSetExt as _;
 use yomichan_rs::SearchSegment;
+
+use crate::FastHashSet;
 
 use crate::drafts::PendingNotesDb;
 use crate::lookup_view::{LookupResultsEvent, LookupResultsView};
@@ -62,11 +65,8 @@ impl SearchView {
             InputState::new(window, cx).placeholder("Search word or paste sentence…")
         });
         let stylesheets = ycd.load_compiled_stylesheets();
-        let results_view = cx.new(|cx| {
-            let mut v = LookupResultsView::new(window, cx);
-            v.set_stylesheets(stylesheets, cx);
-            v
-        });
+        let results_view =
+            cx.new(|cx| LookupResultsView::new_with_stylesheets(stylesheets, window, cx));
 
         let input_sub = cx.subscribe_in(&input_state, window, |this, _, ev, _window, cx| {
             match ev {
@@ -130,12 +130,19 @@ impl SearchView {
         self
     }
 
-    fn drafted_terms_for_active_profile(&self) -> HashSet<String> {
+    fn drafted_terms_for_active_profile(&self) -> Arc<FastHashSet<String>> {
         let profile = self.ycd.active_profile_name();
         self.drafts_db
             .as_ref()
             .map(|db| db.drafted_terms_for_profile(&profile))
-            .unwrap_or_default()
+            .unwrap_or_else(|| Arc::new(FastHashSet::new()))
+    }
+
+    /// Syncs the compiled stylesheet cache into the results view (e.g. after dictionary changes).
+    pub fn refresh_stylesheets(&mut self, cx: &mut Context<Self>) {
+        let stylesheets = self.ycd.load_compiled_stylesheets();
+        self.results_view
+            .update(cx, |v, cx| v.set_stylesheets(stylesheets, cx));
     }
 
     /// Attaches persisted [`SharedUiSettings`] so the Save/Anki button reflects user preference.
@@ -309,7 +316,10 @@ impl SearchView {
                             .iter()
                             .position(|seg| !seg.entries.is_empty());
 
-                        let focused = this.focused_outcome(&query);
+                        let mut focused = this.focused_outcome(&query);
+                        if this.active_segment_idx == Some(0) {
+                            focused.parsed_doms = outcome.parsed_doms;
+                        }
                         this.check_anki_existence_for_outcome(&focused, cx);
                         let drafted = this.drafted_terms_for_active_profile();
                         this.results_view.update(cx, |v, cx| {
@@ -332,6 +342,7 @@ impl SearchView {
                     matched_byte_len: seg.text.len(),
                     entries: seg.entries.clone(),
                     segments: self.segments.clone(),
+                    parsed_doms: None,
                 };
             }
         }
@@ -341,6 +352,7 @@ impl SearchView {
             matched_byte_len: 0,
             entries: Vec::new(),
             segments: self.segments.clone(),
+            parsed_doms: None,
         }
     }
 
@@ -359,6 +371,7 @@ impl SearchView {
             matched_byte_len: seg.text.len(),
             entries: seg.entries.clone(),
             segments: self.segments.clone(),
+            parsed_doms: None,
         };
         self.check_anki_existence_for_outcome(&outcome, cx);
         let drafted = self.drafted_terms_for_active_profile();

@@ -211,6 +211,7 @@ fn resolve_offset_lookup(
                 matched_byte_len: token.len(),
                 entries: Vec::new(),
                 segments: Vec::new(),
+                parsed_doms: None,
             };
             (
                 snapped,

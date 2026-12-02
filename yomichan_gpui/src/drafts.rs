@@ -1,14 +1,22 @@
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use arc_swap::ArcSwap;
 use gpui_kit::Global;
 use parking_lot::Mutex;
+use rapidhash::{HashMapExt as _, HashSetExt as _};
 use rusqlite::{Connection, params};
 use yomichan_importer::dictionary_database::TermSourceMatchSource;
 use yomichan_ipc::DraftNotePayload;
 use yomichan_rs::{TermDictionaryEntry, TermHeadword};
+
+use crate::{FastHashMap, FastHashSet};
+
+type DraftedTermsByProfile = FastHashMap<String, Arc<FastHashSet<String>>>;
+
+static EMPTY_DRAFTED_TERMS: LazyLock<Arc<FastHashSet<String>>> =
+    LazyLock::new(|| Arc::new(FastHashSet::new()));
 
 /// Cross-platform canonical data directory shared by `yomichan-app`, extensions, and CLI tools.
 pub fn default_data_dir() -> PathBuf {
@@ -94,6 +102,7 @@ fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftNote> {
 #[derive(Clone)]
 pub struct PendingNotesDb {
     conn: Arc<Mutex<Connection>>,
+    drafted_cache: Arc<ArcSwap<DraftedTermsByProfile>>,
 }
 
 impl Global for PendingNotesDb {}
@@ -158,8 +167,11 @@ impl PendingNotesDb {
             [],
         )?;
 
+        let drafted_cache = Arc::new(ArcSwap::from_pointee(query_drafted_cache(&conn)));
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            drafted_cache,
         })
     }
 
@@ -184,7 +196,9 @@ impl PendingNotesDb {
                 profile,
             ],
         )?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+        Ok(id)
     }
 
     /// Serializes a [`TermDictionaryEntry`] and queues it as a draft for `profile`.
@@ -241,6 +255,7 @@ impl PendingNotesDb {
     pub fn delete(&self, id: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM pending_notes WHERE id = ?1", params![id])?;
+        self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
         Ok(())
     }
 
@@ -268,43 +283,53 @@ impl PendingNotesDb {
     }
 
     /// Returns all currently drafted headword terms across all profiles (both exact trimmed and lowercased).
-    pub fn drafted_terms(&self) -> HashSet<String> {
-        let conn = self.conn.lock();
-        let Ok(mut stmt) = conn.prepare("SELECT DISTINCT term FROM pending_notes") else {
-            return HashSet::new();
-        };
-        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
-            return HashSet::new();
-        };
-        collect_drafted_terms(rows.flatten())
+    pub fn drafted_terms(&self) -> FastHashSet<String> {
+        let cache = self.drafted_cache.load();
+        let mut out = FastHashSet::new();
+        for set in cache.values() {
+            out.extend(set.iter().cloned());
+        }
+        out
     }
 
-    /// Returns currently drafted headword terms for `profile` (both exact trimmed and lowercased).
-    pub fn drafted_terms_for_profile(&self, profile: &str) -> HashSet<String> {
+    /// Returns currently drafted headword terms for `profile` (both exact trimmed and lowercased)
+    /// via a lock-free in-memory cache snapshot.
+    pub fn drafted_terms_for_profile(&self, profile: &str) -> Arc<FastHashSet<String>> {
         let profile = normalize_profile(Some(profile));
-        let conn = self.conn.lock();
-        let Ok(mut stmt) =
-            conn.prepare("SELECT DISTINCT term FROM pending_notes WHERE profile = ?1")
-        else {
-            return HashSet::new();
-        };
-        let Ok(rows) = stmt.query_map(params![profile], |row| row.get::<_, String>(0)) else {
-            return HashSet::new();
-        };
-        collect_drafted_terms(rows.flatten())
+        let cache = self.drafted_cache.load();
+        cache
+            .get(profile)
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&EMPTY_DRAFTED_TERMS))
     }
 }
 
-fn collect_drafted_terms(terms: impl Iterator<Item = String>) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for term in terms {
+fn query_drafted_cache(conn: &Connection) -> DraftedTermsByProfile {
+    let Ok(mut stmt) = conn.prepare("SELECT DISTINCT profile, term FROM pending_notes") else {
+        return DraftedTermsByProfile::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return DraftedTermsByProfile::new();
+    };
+
+    let mut grouped: FastHashMap<String, FastHashSet<String>> = FastHashMap::new();
+    for (profile_raw, term) in rows.flatten() {
         let trimmed = term.trim();
-        if !trimmed.is_empty() {
-            out.insert(trimmed.to_lowercase());
-            out.insert(trimmed.to_string());
+        if trimmed.is_empty() {
+            continue;
         }
+        let profile = normalize_profile(Some(&profile_raw)).to_string();
+        let set = grouped.entry(profile).or_default();
+        set.insert(trimmed.to_lowercase());
+        set.insert(trimmed.to_string());
     }
-    out
+
+    grouped
+        .into_iter()
+        .map(|(k, v)| (k, Arc::new(v)))
+        .collect()
 }
 
 /// Converts a [`TermDictionaryEntry`] into a [`DraftNotePayload`] suitable for IPC or SQLite.
@@ -480,9 +505,20 @@ mod tests {
 
         db.delete(de_id).expect("delete German");
         assert_eq!(db.count_for_profile("German"), 0);
+        assert!(db.drafted_terms_for_profile("German").is_empty());
         assert_eq!(db.count_for_profile("Spanish"), 1);
         assert_eq!(db.count_for_profile("Default"), 2);
         assert_eq!(db.count(), 3);
+
+        // Duplicate terms in the same profile keep the term cached until the last copy is deleted.
+        let es_dup_id = db
+            .insert_payload(&sample_payload("casa", Some("Spanish")))
+            .expect("insert duplicate Spanish");
+        assert!(db.drafted_terms_for_profile("Spanish").contains("casa"));
+        db.delete(es_id).expect("delete first Spanish copy");
+        assert!(db.drafted_terms_for_profile("Spanish").contains("casa"));
+        db.delete(es_dup_id).expect("delete second Spanish copy");
+        assert!(!db.drafted_terms_for_profile("Spanish").contains("casa"));
     }
 
     #[test]

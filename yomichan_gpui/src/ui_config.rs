@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use gpui_kit::Global;
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::drafts::default_data_dir;
@@ -38,7 +38,7 @@ pub fn default_ui_settings_path() -> PathBuf {
 #[derive(Clone)]
 pub struct SharedUiSettings {
     path: PathBuf,
-    inner: Arc<RwLock<UiSettings>>,
+    inner: Arc<ArcSwap<UiSettings>>,
 }
 
 impl Global for SharedUiSettings {}
@@ -52,7 +52,7 @@ impl SharedUiSettings {
             .unwrap_or_default();
         Self {
             path,
-            inner: Arc::new(RwLock::new(settings)),
+            inner: Arc::new(ArcSwap::from_pointee(settings)),
         }
     }
 
@@ -62,17 +62,18 @@ impl SharedUiSettings {
                 fs::create_dir_all(parent)?;
             }
         }
-        let body = toml::to_string_pretty(&*self.inner.read())?;
+        let body = toml::to_string_pretty(&**self.inner.load())?;
         fs::write(&self.path, body)?;
         Ok(())
     }
 
     pub fn queue_notes_by_default(&self) -> bool {
-        self.inner.read().queue_notes_by_default
+        self.inner.load().queue_notes_by_default
     }
 
     pub fn set_queue_notes_by_default(&self, val: bool) {
-        self.inner.write().queue_notes_by_default = val;
+        self.inner
+            .store(Arc::new(UiSettings { queue_notes_by_default: val }));
         if let Err(err) = self.save() {
             tracing::warn!("Failed to persist ui_settings.toml: {err}");
         }

@@ -1,6 +1,5 @@
 mod sidebar;
 
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,6 +9,9 @@ use gpui_kit::{
     component::{ActiveTheme, h_flex, v_flex},
     div, px,
 };
+use rapidhash::HashMapExt as _;
+
+use crate::FastHashMap;
 
 use crate::anki_view::{AnkiView, AnkiViewEvent};
 use crate::dictionaries_view::{DictionariesView, DictionariesViewEvent};
@@ -53,7 +55,7 @@ pub struct AppShell {
     anki_view: Entity<AnkiView>,
     settings_view: Entity<SettingsView>,
     extensions: Vec<RegisteredExtension>,
-    extension_index: HashMap<String, usize>,
+    extension_index: FastHashMap<String, usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -85,6 +87,7 @@ impl AppShell {
                 this.refresh_sidebar_counts();
                 this.search_view.update(cx, |v, cx| {
                     v.sync_metadata(cx);
+                    v.refresh_stylesheets(cx);
                     v.rerun_current_search(cx);
                 });
                 cx.notify();
@@ -153,7 +156,7 @@ impl AppShell {
         };
 
         let mut registered = Vec::with_capacity(extensions.len());
-        let mut extension_index = HashMap::new();
+        let mut extension_index = FastHashMap::new();
         for ext in extensions {
             let id = ext.id();
             let title = ext.title();

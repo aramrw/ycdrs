@@ -3,6 +3,9 @@
 //! Built directly on `gpui-kit` (GPUI + GPUI Base + GPUI Component) with zero JavaScript
 //! and zero WebView dependencies.
 
+pub type FastHashMap<K, V> = rapidhash::RapidHashMap<K, V>;
+pub type FastHashSet<T> = rapidhash::RapidHashSet<T>;
+
 pub mod anki_view;
 pub mod css;
 pub mod dictionaries_view;

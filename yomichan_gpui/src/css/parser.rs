@@ -1,13 +1,171 @@
 //! Generic CSS stylesheet, selector, and value parser for Yomitan dictionary styles.
 
-use std::collections::HashMap;
-
 use gpui_kit::{Hsla, Rgba};
+use rapidhash::HashMapExt as _;
+
+use crate::FastHashMap;
 
 /// A compiled CSS stylesheet consisting of rules in source order.
 #[derive(Clone, Debug, Default)]
 pub struct Stylesheet {
     pub rules: Vec<CssRule>,
+    index: StyleIndex,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RuleBucketIndex {
+    is_empty: bool,
+    by_tag: FastHashMap<String, Vec<(usize, usize)>>,
+    by_class: FastHashMap<String, Vec<(usize, usize)>>,
+    by_attr: FastHashMap<String, Vec<(usize, usize)>>,
+    universal: Vec<(usize, usize)>,
+}
+
+impl RuleBucketIndex {
+    fn push(&mut self, sel: &ComplexSelector, rule_idx: usize, sel_idx: usize) {
+        self.is_empty = false;
+        let entry = (rule_idx, sel_idx);
+        let Some((rightmost, _)) = sel.parts.last() else {
+            self.universal.push(entry);
+            return;
+        };
+        if let Some(tag) = &rightmost.tag {
+            self.by_tag.entry(tag.clone()).or_default().push(entry);
+        } else if let Some(cls) = rightmost.classes.first() {
+            self.by_class.entry(cls.clone()).or_default().push(entry);
+        } else if let Some(attr) = rightmost.attrs.first() {
+            self.by_attr
+                .entry(attr.name().to_string())
+                .or_default()
+                .push(entry);
+        } else {
+            self.universal.push(entry);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.is_empty
+    }
+
+    pub(crate) fn for_each_candidate(
+        &self,
+        tag: &str,
+        classes: Option<&str>,
+        attrs: &[(String, String)],
+        is_open: bool,
+        mut f: impl FnMut(usize, usize),
+    ) {
+        if self.is_empty {
+            return;
+        }
+        for &(r, s) in &self.universal {
+            f(r, s);
+        }
+        if let Some(list) = self.by_tag.get(tag) {
+            for &(r, s) in list {
+                f(r, s);
+            }
+        }
+        if let Some(class_str) = classes {
+            for cls in class_str.split_whitespace().filter(|c| !c.is_empty()) {
+                if let Some(list) = self.by_class.get(cls) {
+                    for &(r, s) in list {
+                        f(r, s);
+                    }
+                }
+            }
+        }
+        let mut saw_open = false;
+        for (name, _) in attrs {
+            if name == "open" {
+                saw_open = true;
+            }
+            if let Some(list) = self.by_attr.get(name.as_str()) {
+                for &(r, s) in list {
+                    f(r, s);
+                }
+            }
+        }
+        if is_open && !saw_open && tag == "details" {
+            if let Some(list) = self.by_attr.get("open") {
+                for &(r, s) in list {
+                    f(r, s);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StyleIndex {
+    element: RuleBucketIndex,
+    before: RuleBucketIndex,
+    after: RuleBucketIndex,
+    marker: RuleBucketIndex,
+}
+
+impl Default for StyleIndex {
+    fn default() -> Self {
+        Self {
+            element: RuleBucketIndex {
+                is_empty: true,
+                by_tag: FastHashMap::new(),
+                by_class: FastHashMap::new(),
+                by_attr: FastHashMap::new(),
+                universal: Vec::new(),
+            },
+            before: RuleBucketIndex {
+                is_empty: true,
+                by_tag: FastHashMap::new(),
+                by_class: FastHashMap::new(),
+                by_attr: FastHashMap::new(),
+                universal: Vec::new(),
+            },
+            after: RuleBucketIndex {
+                is_empty: true,
+                by_tag: FastHashMap::new(),
+                by_class: FastHashMap::new(),
+                by_attr: FastHashMap::new(),
+                universal: Vec::new(),
+            },
+            marker: RuleBucketIndex {
+                is_empty: true,
+                by_tag: FastHashMap::new(),
+                by_class: FastHashMap::new(),
+                by_attr: FastHashMap::new(),
+                universal: Vec::new(),
+            },
+        }
+    }
+}
+
+impl StyleIndex {
+    fn build(rules: &[CssRule]) -> Self {
+        let mut index = Self::default();
+        for (rule_idx, rule) in rules.iter().enumerate() {
+            for (sel_idx, sel) in rule.selectors.iter().enumerate() {
+                let bucket = match sel.pseudo_element {
+                    None => &mut index.element,
+                    Some(PseudoElement::Before) => &mut index.before,
+                    Some(PseudoElement::After) => &mut index.after,
+                    Some(PseudoElement::Marker) => &mut index.marker,
+                };
+                bucket.push(sel, rule_idx, sel_idx);
+            }
+        }
+        index
+    }
+}
+
+impl Stylesheet {
+    pub(crate) fn bucket(&self, pseudo: Option<PseudoElement>) -> &RuleBucketIndex {
+        match pseudo {
+            None => &self.index.element,
+            Some(PseudoElement::Before) => &self.index.before,
+            Some(PseudoElement::After) => &self.index.after,
+            Some(PseudoElement::Marker) => &self.index.marker,
+        }
+    }
 }
 
 /// A single CSS rule with its parsed selector list and declarations.
@@ -66,6 +224,18 @@ pub enum AttrSelector {
     Prefix(String, String),
     Suffix(String, String),
     Contains(String, String),
+}
+
+impl AttrSelector {
+    fn name(&self) -> &str {
+        match self {
+            Self::Exists(name)
+            | Self::Exact(name, _)
+            | Self::Prefix(name, _)
+            | Self::Suffix(name, _)
+            | Self::Contains(name, _) => name,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +332,8 @@ pub fn parse_stylesheet(raw_css: &str) -> Stylesheet {
         source_order += 1;
     }
 
-    Stylesheet { rules }
+    let index = StyleIndex::build(&rules);
+    Stylesheet { rules, index }
 }
 
 /// Parses a semicolon-separated declaration list (from a rule body or inline `style="..."`).
@@ -1287,7 +1458,7 @@ pub fn parse_css_string(value: &str) -> Option<String> {
 }
 
 /// Evaluates a CSS `content` property value (string literals and `counter(name)` calls).
-pub fn parse_content_value(value: &str, counters: &HashMap<String, i32>) -> Option<String> {
+pub fn parse_content_value(value: &str, counters: &FastHashMap<String, i32>) -> Option<String> {
     let t = value.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("normal") {
         return None;
@@ -1407,7 +1578,7 @@ summary[data-sc-content="summary-entry"] ~ div {
             .expect("calc should resolve");
         assert!((px_val - 3.0).abs() < 0.01);
 
-        let mut counters = HashMap::new();
+        let mut counters = FastHashMap::new();
         counters.insert("gloss".to_string(), 3);
         assert_eq!(
             parse_content_value("counter(gloss) \".\"", &counters).as_deref(),

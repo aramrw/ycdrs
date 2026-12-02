@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -17,9 +16,12 @@ use gpui_kit::{
     },
     div, px,
 };
+use rapidhash::HashSetExt as _;
 use yomichan_ipc::{PopupAnchor, compute_popup_origin};
 use yomichan_rs::TermDictionaryEntry;
 use yomichan_rs::anki::core::NoteBuildOptions;
+
+use crate::FastHashSet;
 
 use crate::drafts::PendingNotesDb;
 use crate::lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
@@ -80,9 +82,8 @@ impl DictionaryPopupView {
         let queue_default = ui_settings.queue_notes_by_default();
         let stylesheets = ycd.load_compiled_stylesheets();
         let results_view = cx.new(|cx| {
-            let mut v = LookupResultsView::new(window, cx);
+            let mut v = LookupResultsView::new_with_stylesheets(stylesheets, window, cx);
             v.set_queue_notes_by_default(queue_default, cx);
-            v.set_stylesheets(stylesheets, cx);
             v
         });
 
@@ -321,7 +322,7 @@ impl DictionaryPopupView {
 
     fn check_anki_for_outcome(&mut self, outcome: &LookupOutcome, cx: &mut Context<Self>) {
         let mut terms = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::new();
         for entry in &outcome.entries {
             for hw in &entry.headwords {
                 if !hw.term.is_empty() && seen.insert(hw.term.clone()) {
@@ -340,7 +341,7 @@ impl DictionaryPopupView {
         cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                let found = cx
+                let found: FastHashSet<String> = cx
                     .background_executor()
                     .spawn(async move {
                         ycd.0
@@ -348,6 +349,8 @@ impl DictionaryPopupView {
                             .anki()
                             .find_existing_terms(&terms)
                             .unwrap_or_default()
+                            .into_iter()
+                            .collect()
                     })
                     .await;
 

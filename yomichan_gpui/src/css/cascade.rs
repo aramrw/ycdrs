@@ -1,14 +1,15 @@
 //! Generic CSS selector matching and style cascade onto [`ComputedStyle`].
 
-use std::collections::HashMap;
-
 use gpui_kit::{AlignItems, FlexDirection, FlexWrap, FontStyle, FontWeight, Hsla, JustifyContent, TextAlign};
+use rapidhash::HashMapExt as _;
+
+use crate::FastHashMap;
 
 use super::dom::{DomNode, ElementNode};
 use super::parser::{
     AttrSelector, Combinator, ComplexSelector, CompoundSelector, CssThemeVars, Declaration,
     PseudoClass, PseudoElement, RelativeSelector, Stylesheet, parse_color, parse_content_value,
-    parse_inline_declarations, parse_length_px, parse_percent, resolve_vars,
+    parse_length_px, parse_percent, resolve_vars,
 };
 
 /// Context frame for an element within the DOM tree during selector matching.
@@ -240,6 +241,48 @@ fn ua_default_display(tag: &str) -> CssDisplay {
     }
 }
 
+fn collect_matched_rules<'a>(
+    chain: &[AncestorFrame<'_>],
+    target: &AncestorFrame<'_>,
+    stylesheet: &'a Stylesheet,
+    pseudo: Option<PseudoElement>,
+) -> Vec<(bool, (u16, u16, u16), usize, &'a Declaration)> {
+    let bucket = stylesheet.bucket(pseudo);
+    if bucket.is_empty() {
+        return Vec::new();
+    }
+
+    let mut rule_specs: Vec<(usize, (u16, u16, u16))> = Vec::new();
+    bucket.for_each_candidate(
+        &target.elem.tag,
+        target.elem.attr("class"),
+        &target.elem.attrs,
+        target.is_open,
+        |rule_idx, sel_idx| {
+            let rule = &stylesheet.rules[rule_idx];
+            let sel = &rule.selectors[sel_idx];
+            if matches_complex_selector(sel, chain) {
+                if let Some((_, best)) = rule_specs.iter_mut().find(|(idx, _)| *idx == rule_idx) {
+                    if sel.specificity > *best {
+                        *best = sel.specificity;
+                    }
+                } else {
+                    rule_specs.push((rule_idx, sel.specificity));
+                }
+            }
+        },
+    );
+
+    let mut matched = Vec::new();
+    for (rule_idx, spec) in rule_specs {
+        let rule = &stylesheet.rules[rule_idx];
+        for decl in &rule.declarations {
+            matched.push((decl.important, spec, rule.source_order, decl));
+        }
+    }
+    matched
+}
+
 /// Computes the cascaded [`ComputedStyle`] for the element at `chain.last()`.
 pub fn compute_element_style(
     chain: &[AncestorFrame<'_>],
@@ -252,29 +295,10 @@ pub fn compute_element_style(
     };
 
     let mut style = ComputedStyle::inherited_for_element(&target.elem.tag, parent_style, theme);
-    let mut matched: Vec<(bool, (u16, u16, u16), usize, &Declaration)> = Vec::new();
+    let mut matched = collect_matched_rules(chain, target, stylesheet, None);
 
-    for rule in &stylesheet.rules {
-        let best_spec = rule
-            .selectors
-            .iter()
-            .filter(|sel| sel.pseudo_element.is_none() && matches_complex_selector(sel, chain))
-            .map(|sel| sel.specificity)
-            .max();
-        if let Some(spec) = best_spec {
-            for decl in &rule.declarations {
-                matched.push((decl.important, spec, rule.source_order, decl));
-            }
-        }
-    }
-
-    let inline_decls = target
-        .elem
-        .attr("style")
-        .map(parse_inline_declarations)
-        .unwrap_or_default();
     let inline_order = stylesheet.rules.len();
-    for decl in &inline_decls {
+    for decl in &target.elem.inline_decls {
         matched.push((decl.important, (u16::MAX, 0, 0), inline_order, decl));
     }
 
@@ -288,7 +312,7 @@ pub fn compute_element_style(
     }
 
     // Pass 2: apply all non-font-size declarations.
-    let dummy_counters = HashMap::new();
+    let dummy_counters = FastHashMap::new();
     for (_, _, _, decl) in &matched {
         if decl.property != "font-size" {
             apply_declaration(decl, &mut style, theme, &dummy_counters);
@@ -306,26 +330,13 @@ pub fn compute_pseudo_style(
     pseudo: PseudoElement,
     stylesheet: &Stylesheet,
     theme: &CssThemeVars,
-    counters: &HashMap<String, i32>,
+    counters: &FastHashMap<String, i32>,
 ) -> Option<ComputedStyle> {
-    let mut matched: Vec<(bool, (u16, u16, u16), usize, &Declaration)> = Vec::new();
-
-    for rule in &stylesheet.rules {
-        let best_spec = rule
-            .selectors
-            .iter()
-            .filter(|sel| {
-                sel.pseudo_element == Some(pseudo) && matches_complex_selector(sel, chain)
-            })
-            .map(|sel| sel.specificity)
-            .max();
-        if let Some(spec) = best_spec {
-            for decl in &rule.declarations {
-                matched.push((decl.important, spec, rule.source_order, decl));
-            }
-        }
+    if stylesheet.bucket(Some(pseudo)).is_empty() {
+        return None;
     }
-
+    let target = chain.last()?;
+    let mut matched = collect_matched_rules(chain, target, stylesheet, Some(pseudo));
     if matched.is_empty() {
         return None;
     }
@@ -372,7 +383,7 @@ fn apply_declaration(
     decl: &Declaration,
     style: &mut ComputedStyle,
     theme: &CssThemeVars,
-    counters: &HashMap<String, i32>,
+    counters: &FastHashMap<String, i32>,
 ) {
     let prop = decl.property.as_str();
     let val = decl.value.trim();
@@ -1233,7 +1244,7 @@ details[data-sc-content="details-entry-examples"][open] > summary::before { cont
         ];
         let sum_style = compute_element_style(&ex_closed_chain, &root_style, &sheet, &theme);
         assert_eq!(sum_style.font_size, 0.0);
-        let counters = HashMap::new();
+        let counters = FastHashMap::new();
         let before_closed = compute_pseudo_style(
             &ex_closed_chain,
             &sum_style,
@@ -1257,5 +1268,76 @@ details[data-sc-content="details-entry-examples"][open] > summary::before { cont
         )
         .unwrap();
         assert_eq!(before_open.content.as_deref(), Some("▾"));
+    }
+
+    #[test]
+    fn indexed_buckets_handle_classes_attrs_open_universal_and_multi_selectors() {
+        let css = r#"
+            .badge, div.badge { padding: 4px; margin: 2px; }
+            [data-sc-content="note"] { font-style: italic; }
+            [open] { display: flex; }
+            * { text-decoration: underline; }
+            :not(.muted) { font-weight: bold; }
+            :is(span.hi, p.hi) { line-height: 20px; }
+            .badge::after { content: "!"; }
+        "#;
+        let sheet = parse_stylesheet(css);
+        let theme = CssThemeVars::default();
+        let root_style = ComputedStyle::root(&theme);
+        let counters = FastHashMap::new();
+
+        // Multi-selector + class + universal + :not + ::after
+        let dom = parse_html(r#"<div class="badge" data-sc-content="note" style="padding: 8px;">hi</div>"#);
+        let DomNode::Element(el) = &dom[0] else { panic!() };
+        assert!(!el.inline_decls.is_empty());
+        let chain = vec![AncestorFrame {
+            elem: el,
+            child_index: 0,
+            sibling_count: 1,
+            siblings: &dom,
+            is_open: false,
+            inherited_lang: None,
+        }];
+        let style = compute_element_style(&chain, &root_style, &sheet, &theme);
+        // Inline padding: 8px overrides rule padding: 4px.
+        assert_eq!(style.padding, [8.0; 4]);
+        assert_eq!(style.margin, [2.0; 4]);
+        assert_eq!(style.font_style, FontStyle::Italic);
+        assert!(style.underline);
+        assert_eq!(style.font_weight, FontWeight::BOLD);
+
+        let after = compute_pseudo_style(&chain, &style, PseudoElement::After, &sheet, &theme, &counters)
+            .expect("after pseudo should match");
+        assert_eq!(after.content.as_deref(), Some("!"));
+        assert!(compute_pseudo_style(&chain, &style, PseudoElement::Marker, &sheet, &theme, &counters).is_none());
+
+        // [open] attribute selector without tag when frame.is_open == true
+        let det_dom = parse_html(r#"<details class="muted"><summary>s</summary></details>"#);
+        let DomNode::Element(det) = &det_dom[0] else { panic!() };
+        let det_chain = vec![AncestorFrame {
+            elem: det,
+            child_index: 0,
+            sibling_count: 1,
+            siblings: &det_dom,
+            is_open: true,
+            inherited_lang: None,
+        }];
+        let det_style = compute_element_style(&det_chain, &root_style, &sheet, &theme);
+        assert_eq!(det_style.display, CssDisplay::Flex);
+        assert_eq!(det_style.font_weight, FontWeight::NORMAL);
+
+        // :is(...) universal bucket
+        let span_dom = parse_html(r#"<span class="hi">x</span>"#);
+        let DomNode::Element(sp) = &span_dom[0] else { panic!() };
+        let span_chain = vec![AncestorFrame {
+            elem: sp,
+            child_index: 0,
+            sibling_count: 1,
+            siblings: &span_dom,
+            is_open: false,
+            inherited_lang: None,
+        }];
+        let span_style = compute_element_style(&span_chain, &root_style, &sheet, &theme);
+        assert_eq!(span_style.line_height, Some(20.0));
     }
 }

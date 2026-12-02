@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use rapidhash::HashSetExt as _;
+
+use crate::FastHashSet;
 
 use gpui_kit::{
     AsyncApp, Context, WeakEntity, Window,
@@ -20,7 +22,7 @@ impl SearchView {
         cx: &mut Context<Self>,
     ) {
         let mut terms = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::new();
         for entry in &outcome.entries {
             for hw in &entry.headwords {
                 if !hw.term.is_empty() && seen.insert(hw.term.clone()) {
@@ -39,7 +41,7 @@ impl SearchView {
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                let found = cx
+                let found: FastHashSet<String> = cx
                     .background_executor()
                     .spawn(async move {
                         ycd.0
@@ -47,6 +49,8 @@ impl SearchView {
                             .anki()
                             .find_existing_terms(&terms)
                             .unwrap_or_default()
+                            .into_iter()
+                            .collect()
                     })
                     .await;
 

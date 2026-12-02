@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 use gpui_kit::{
@@ -12,6 +11,7 @@ use gpui_kit::{
 };
 use yomichan_importer::structured_content::TermGlossaryContentGroup;
 
+use crate::FastHashSet;
 use crate::css::{DomNode, Stylesheet, parse_html, render_styled_dom};
 use crate::html::{GlossaryNode, extract_yomitan_query_link};
 
@@ -29,7 +29,7 @@ pub fn render_glossary_entry(
     base_id: impl Into<String>,
     group: &TermGlossaryContentGroup,
     plain_text_mode: bool,
-    expanded_details: &HashSet<String>,
+    expanded_details: &FastHashSet<String>,
     on_link_click: OnGlossaryLinkClick,
     on_toggle_detail: OnToggleDetail,
     cx: &App,
@@ -67,7 +67,7 @@ pub fn render_styled_glossary_entry(
     parsed_dom: &[DomNode],
     stylesheet: Option<&Stylesheet>,
     plain_text_mode: bool,
-    expanded_details: &HashSet<String>,
+    expanded_details: &FastHashSet<String>,
     on_link_click: OnGlossaryLinkClick,
     on_toggle_detail: OnToggleDetail,
     cx: &App,
@@ -101,7 +101,7 @@ pub fn render_parsed_glossary_entry(
     group: &TermGlossaryContentGroup,
     parsed_blocks: &[GlossaryNode],
     plain_text_mode: bool,
-    expanded_details: &HashSet<String>,
+    expanded_details: &FastHashSet<String>,
     on_link_click: OnGlossaryLinkClick,
     on_toggle_detail: OnToggleDetail,
     cx: &App,
@@ -130,7 +130,7 @@ pub fn render_parsed_glossary_entry(
 fn render_nodes(
     scope: &str,
     nodes: &[GlossaryNode],
-    expanded_details: &HashSet<String>,
+    expanded_details: &FastHashSet<String>,
     on_link_click: OnGlossaryLinkClick,
     on_toggle_detail: OnToggleDetail,
     cx: &App,
@@ -163,7 +163,7 @@ fn render_nodes(
 fn render_node(
     node_key: &str,
     node: &GlossaryNode,
-    expanded_details: &HashSet<String>,
+    expanded_details: &FastHashSet<String>,
     on_link_click: OnGlossaryLinkClick,
     on_toggle_detail: OnToggleDetail,
     cx: &App,

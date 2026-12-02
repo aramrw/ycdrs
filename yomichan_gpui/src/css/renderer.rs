@@ -1,7 +1,10 @@
 //! Generic compiler from DOM + CSS [`Stylesheet`] to native GPUI elements.
 
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use rapidhash::HashMapExt as _;
+
+use crate::{FastHashMap, FastHashSet};
 
 use gpui_kit::{
     AnyElement, App, ElementId, FlexDirection, HighlightStyle, InteractiveElement,
@@ -25,11 +28,11 @@ use super::parser::{CssThemeVars, PseudoElement, Stylesheet};
 struct RenderCtx<'a> {
     stylesheet: &'a Stylesheet,
     theme: CssThemeVars,
-    expanded_details: &'a HashSet<String>,
+    expanded_details: &'a FastHashSet<String>,
     on_link_click: OnGlossaryLinkClick,
     on_toggle_detail: OnToggleDetail,
     cx: &'a App,
-    counters: HashMap<String, i32>,
+    counters: FastHashMap<String, i32>,
     next_id: usize,
 }
 
@@ -56,7 +59,7 @@ pub fn render_styled_dom(
     scope: &str,
     nodes: &[DomNode],
     stylesheet: &Stylesheet,
-    expanded_details: &HashSet<String>,
+    expanded_details: &FastHashSet<String>,
     on_link_click: OnGlossaryLinkClick,
     on_toggle_detail: OnToggleDetail,
     cx: &App,
@@ -79,7 +82,7 @@ pub fn render_styled_dom(
         on_link_click,
         on_toggle_detail,
         cx,
-        counters: HashMap::new(),
+        counters: FastHashMap::new(),
         next_id: 0,
     };
 

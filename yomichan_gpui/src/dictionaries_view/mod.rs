@@ -2,7 +2,6 @@ mod card;
 mod header;
 mod list;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::{
@@ -11,9 +10,12 @@ use gpui_kit::{
     component::{ActiveTheme, notification::Notification, scroll::ScrollableElement, v_flex},
     div, px,
 };
+use rapidhash::HashMapExt as _;
 use tokio::sync::mpsc as async_mpsc;
 use yomichan_rs::database::DictionarySummary;
 use yomichan_rs::database::dictionary_importer::ImportProgress;
+
+use crate::FastHashMap;
 
 use crate::service::SharedYomichan;
 use crate::toast::push_toast;
@@ -33,7 +35,7 @@ pub struct DictionariesView {
     ycd: SharedYomichan,
     active_profile: String,
     summaries: Vec<DictionarySummary>,
-    enabled_map: HashMap<String, bool>,
+    enabled_map: FastHashMap<String, bool>,
     importing: bool,
     import_progress: Option<ImportProgress>,
 }
@@ -46,7 +48,7 @@ impl DictionariesView {
             ycd,
             active_profile: "Default".to_string(),
             summaries: Vec::new(),
-            enabled_map: HashMap::new(),
+            enabled_map: FastHashMap::new(),
             importing: false,
             import_progress: None,
         };
@@ -149,6 +151,7 @@ impl DictionariesView {
                 this.import_progress = None;
                 match res {
                     Ok(()) => {
+                        this.ycd.invalidate_stylesheets();
                         this.reload_from_db();
                         push_toast(
                             window,
@@ -206,6 +209,7 @@ impl DictionariesView {
             let _ = this.update_in(cx, |this, window, cx| {
                 match res {
                     Ok(()) => {
+                        this.ycd.invalidate_stylesheets();
                         this.reload_from_db();
                         push_toast(
                             window,
