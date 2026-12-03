@@ -1,3 +1,4 @@
+mod app_icon;
 mod ipc_handler;
 
 #[global_allocator]
@@ -72,10 +73,11 @@ fn open_or_focus_main_window(
     }
 
     let bounds = Bounds::centered(None, gpui_kit::size(px(1100.0), px(740.0)), cx);
-    let options = WindowOptions {
+    let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
     };
+    app_icon::apply_window_icon(&mut options);
 
     let ycd_shell = ycd.clone();
     let drafts_shell = drafts.clone();
@@ -174,6 +176,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     app.run(move |cx| {
+        app_icon::set_macos_dock_icon();
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         Theme::global_mut(cx).notification.placement = gpui_kit::Anchor::BottomRight;

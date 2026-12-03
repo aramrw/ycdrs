@@ -7,6 +7,7 @@ use gpui_kit::{
         h_flex,
         input::Input,
         menu::{DropdownMenu as _, PopupMenuItem},
+        switch::Switch,
         v_flex,
     },
     div, px,
@@ -308,6 +309,46 @@ pub fn render_setup_tab(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEleme
                 ),
             );
     }
+
+    col = col.child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .p_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(fg)
+                            .child("Check duplicates on open"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(
+                                "Automatically check queued drafts against Anki when opening the Drafts tab. Clicking a saved note always checks.",
+                            ),
+                    ),
+            )
+            .child(
+                Switch::new("anki-check-dups-on-open")
+                    .checked(view.check_duplicates_on_open())
+                    .small()
+                    .on_click(cx.listener(|this, next: &bool, _, cx| {
+                        this.set_check_duplicates_on_open(*next, cx);
+                    })),
+            ),
+    );
 
     col.into_any_element()
 }

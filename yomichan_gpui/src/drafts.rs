@@ -251,6 +251,23 @@ impl PendingNotesDb {
         Ok(notes)
     }
 
+    /// Updates a draft's `term` and `sentence` in place and refreshes the drafted terms cache.
+    pub fn update_term_and_sentence(
+        &self,
+        id: i64,
+        term: &str,
+        sentence: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let clean_sentence = sentence.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE pending_notes SET term = ?1, sentence = ?2 WHERE id = ?3",
+            params![term, clean_sentence, id],
+        )?;
+        self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+        Ok(())
+    }
+
     /// Removes a draft by row ID.
     pub fn delete(&self, id: i64) -> anyhow::Result<()> {
         let conn = self.conn.lock();
@@ -453,6 +470,42 @@ mod tests {
         assert_eq!(db.count(), 0);
         assert!(db.drafted_terms().is_empty());
         assert_eq!(db.count_for_profile(DEFAULT_PROFILE), 0);
+    }
+
+    #[test]
+    fn update_term_and_sentence_refreshes_row_and_cache() {
+        let db = PendingNotesDb::in_memory().expect("in-memory drafts db");
+        let id = db
+            .insert_payload(&DraftNotePayload {
+                term: "食べる".to_string(),
+                reading: "たべる".to_string(),
+                definition: "to eat".to_string(),
+                sentence: Some("ご飯を食べる。".to_string()),
+                audio_path: None,
+                image_path: None,
+                tags: Vec::new(),
+                serialized_entry_json: None,
+                profile: Some("Japanese".to_string()),
+            })
+            .expect("insert");
+
+        assert!(db.drafted_terms_for_profile("Japanese").contains("食べる"));
+
+        db.update_term_and_sentence(id, "飲む", Some("  水を飲む。  "))
+            .expect("update");
+
+        let rows = db.list_for_profile("Japanese").expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].term, "飲む");
+        assert_eq!(rows[0].sentence.as_deref(), Some("水を飲む。"));
+        let cached = db.drafted_terms_for_profile("Japanese");
+        assert!(!cached.contains("食べる"));
+        assert!(cached.contains("飲む"));
+
+        db.update_term_and_sentence(id, "飲む", Some("   "))
+            .expect("clear sentence");
+        let rows = db.list_for_profile("Japanese").expect("list after clear");
+        assert_eq!(rows[0].sentence, None);
     }
 
     #[test]

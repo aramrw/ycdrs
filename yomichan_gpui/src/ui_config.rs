@@ -31,6 +31,10 @@ pub struct UiSettings {
     /// manually from the Anki tab. When `false`, pushes directly to AnkiConnect.
     #[serde(default = "default_true")]
     pub queue_notes_by_default: bool,
+    /// When `true` (default), opening the Anki Drafts tab runs a batched duplicate check
+    /// against AnkiConnect.
+    #[serde(default = "default_true")]
+    pub check_duplicates_on_open: bool,
     /// Visual dictionary groups keyed by profile name.
     #[serde(default)]
     pub dictionary_groups: BTreeMap<String, Vec<DictGroup>>,
@@ -40,6 +44,7 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             queue_notes_by_default: true,
+            check_duplicates_on_open: true,
             dictionary_groups: BTreeMap::new(),
         }
     }
@@ -100,6 +105,14 @@ impl SharedUiSettings {
         self.update(|s| s.queue_notes_by_default = val);
     }
 
+    pub fn check_duplicates_on_open(&self) -> bool {
+        self.inner.load().check_duplicates_on_open
+    }
+
+    pub fn set_check_duplicates_on_open(&self, val: bool) {
+        self.update(|s| s.check_duplicates_on_open = val);
+    }
+
     /// Returns the visual dictionary groups configured for `profile`.
     pub fn dictionary_groups(&self, profile: &str) -> Vec<DictGroup> {
         self.inner
@@ -130,6 +143,7 @@ mod tests {
     fn defaults_to_queueing_notes_and_roundtrips_toml() {
         let defaults = UiSettings::default();
         assert!(defaults.queue_notes_by_default);
+        assert!(defaults.check_duplicates_on_open);
         assert!(defaults.dictionary_groups.is_empty());
 
         let dir = std::env::temp_dir().join(format!(
@@ -141,10 +155,13 @@ mod tests {
 
         let store = SharedUiSettings::load_or_default(&path);
         assert!(store.queue_notes_by_default());
+        assert!(store.check_duplicates_on_open());
         store.set_queue_notes_by_default(false);
+        store.set_check_duplicates_on_open(false);
 
         let reloaded = SharedUiSettings::load_or_default(&path);
         assert!(!reloaded.queue_notes_by_default());
+        assert!(!reloaded.check_duplicates_on_open());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -188,6 +205,7 @@ mod tests {
         let parsed: UiSettings =
             toml::from_str("queue_notes_by_default = false\n").expect("parse legacy toml");
         assert!(!parsed.queue_notes_by_default);
+        assert!(parsed.check_duplicates_on_open);
         assert!(parsed.dictionary_groups.is_empty());
     }
 }

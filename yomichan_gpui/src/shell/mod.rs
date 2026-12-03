@@ -88,7 +88,10 @@ impl AppShell {
         let dictionaries_view = cx.new(|cx| {
             DictionariesView::new(ycd.clone(), window, cx).with_ui_settings(ui_settings.clone())
         });
-        let anki_view = cx.new(|cx| AnkiView::new(ycd.clone(), drafts_db.clone(), window, cx));
+        let anki_view = cx.new(|cx| {
+            AnkiView::new(ycd.clone(), drafts_db.clone(), window, cx)
+                .with_ui_settings(ui_settings.clone())
+        });
         let extensions_view =
             cx.new(|cx| ExtensionsView::new(ext_mgr.clone(), ipc_addr.clone(), cx));
         let settings_view = cx.new(|cx| {
@@ -280,8 +283,7 @@ impl AppShell {
             ActivePage::Anki => {
                 self.refresh_sidebar_counts();
                 self.anki_view.update(cx, |v, cx| {
-                    v.reload_drafts();
-                    cx.notify();
+                    v.on_page_opened(cx);
                 });
             }
             ActivePage::Extensions => {
