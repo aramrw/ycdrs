@@ -170,11 +170,11 @@ pub fn render_drafts_tab(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyElem
         let id = draft.id;
         let exists_in_anki = view.draft_exists_in_anki(&draft.term);
 
-        let mut badges = h_flex().items_center().gap_1();
-        if draft.audio_path.is_some() {
+        let mut badges = h_flex().flex_wrap().items_center().gap_1();
+        if draft.has_audio() {
             badges = badges.child(Tag::color(ColorName::Blue).small().child("Audio"));
         }
-        if draft.image_path.is_some() {
+        if draft.has_image() {
             badges = badges.child(Tag::color(ColorName::Amber).small().child("Image"));
         }
         for tag in &draft.tags {

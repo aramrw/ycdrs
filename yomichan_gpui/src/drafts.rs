@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use gpui_kit::Global;
 use parking_lot::Mutex;
 use rapidhash::{HashMapExt as _, HashSetExt as _};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use yomichan_importer::dictionary_database::TermSourceMatchSource;
 use yomichan_ipc::DraftNotePayload;
 use yomichan_rs::{TermDictionaryEntry, TermHeadword};
@@ -66,6 +66,29 @@ fn normalize_profile(profile: Option<&str>) -> &str {
     }
 }
 
+/// Kind of binary media blob attached to a queued draft note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftMediaKind {
+    Audio,
+    Image,
+}
+
+impl DraftMediaKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Audio => "audio",
+            Self::Image => "image",
+        }
+    }
+}
+
+/// Raw media bytes + original filename persisted inside `pending_note_media`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMedia {
+    pub filename: String,
+    pub data: Vec<u8>,
+}
+
 /// Persisted draft Anki note queued when AnkiConnect is offline or mined from an extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftNote {
@@ -76,9 +99,21 @@ pub struct DraftNote {
     pub sentence: Option<String>,
     pub audio_path: Option<String>,
     pub image_path: Option<String>,
+    pub has_audio_blob: bool,
+    pub has_image_blob: bool,
     pub tags: Vec<String>,
     pub serialized_entry_json: Option<String>,
     pub profile: String,
+}
+
+impl DraftNote {
+    pub fn has_audio(&self) -> bool {
+        self.has_audio_blob || self.audio_path.is_some()
+    }
+
+    pub fn has_image(&self) -> bool {
+        self.has_image_blob || self.image_path.is_some()
+    }
 }
 
 fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftNote> {
@@ -95,7 +130,96 @@ fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftNote> {
         tags,
         serialized_entry_json: row.get(8)?,
         profile: row.get(9)?,
+        has_audio_blob: row.get(10)?,
+        has_image_blob: row.get(11)?,
     })
+}
+
+fn read_media_from_path(raw_path: Option<&str>, fallback_name: &str) -> Option<StoredMedia> {
+    let path_str = raw_path.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = Path::new(path_str);
+    if !path.is_file() {
+        return None;
+    }
+    let data = fs::read(path).ok()?;
+    if data.is_empty() {
+        return None;
+    }
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name)
+        .to_string();
+    Some(StoredMedia { filename, data })
+}
+
+fn sanitize_preview_filename(filename: &str, fallback: &str) -> String {
+    let clean: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('.');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn draft_preview_dir() -> PathBuf {
+    std::env::temp_dir().join("yomichan_draft_preview")
+}
+
+fn backfill_existing_media_files(conn: &Connection) -> anyhow::Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id, audio_path, image_path,
+                EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = pending_notes.id AND m.kind = 'audio'),
+                EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = pending_notes.id AND m.kind = 'image')
+         FROM pending_notes
+         WHERE audio_path IS NOT NULL OR image_path IS NOT NULL",
+    )?;
+    let candidates: Vec<(i64, Option<String>, Option<String>, bool, bool)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .filter_map(Result::ok)
+        .collect();
+
+    for (note_id, audio_path, image_path, has_audio, has_image) in candidates {
+        if !has_audio {
+            if let Some(media) = read_media_from_path(audio_path.as_deref(), "audio.mp3") {
+                conn.execute(
+                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![note_id, DraftMediaKind::Audio.as_str(), media.filename, media.data],
+                )?;
+            }
+        }
+        if !has_image {
+            if let Some(media) = read_media_from_path(image_path.as_deref(), "image.bin") {
+                conn.execute(
+                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![note_id, DraftMediaKind::Image.as_str(), media.filename, media.data],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Thread-safe SQLite store for pending Anki card drafts.
@@ -127,6 +251,7 @@ impl PendingNotesDb {
     }
 
     fn init_conn(conn: Connection) -> anyhow::Result<Self> {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS pending_notes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -167,6 +292,20 @@ impl PendingNotesDb {
             [],
         )?;
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS pending_note_media (
+                note_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY (note_id, kind),
+                FOREIGN KEY (note_id) REFERENCES pending_notes(id) ON DELETE CASCADE
+            )",
+            [],
+        )?;
+
+        backfill_existing_media_files(&conn)?;
+
         let drafted_cache = Arc::new(ArcSwap::from_pointee(query_drafted_cache(&conn)));
 
         Ok(Self {
@@ -179,6 +318,9 @@ impl PendingNotesDb {
     pub fn insert_payload(&self, payload: &DraftNotePayload) -> anyhow::Result<i64> {
         let tags_json = serde_json::to_string(&payload.tags)?;
         let profile = normalize_profile(payload.profile.as_deref());
+        let audio_media = read_media_from_path(payload.audio_path.as_deref(), "audio.mp3");
+        let image_media = read_media_from_path(payload.image_path.as_deref(), "image.bin");
+
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO pending_notes
@@ -197,8 +339,94 @@ impl PendingNotesDb {
             ],
         )?;
         let id = conn.last_insert_rowid();
+        if let Some(media) = audio_media {
+            conn.execute(
+                "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, DraftMediaKind::Audio.as_str(), media.filename, media.data],
+            )?;
+        }
+        if let Some(media) = image_media {
+            conn.execute(
+                "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, DraftMediaKind::Image.as_str(), media.filename, media.data],
+            )?;
+        }
         self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
         Ok(id)
+    }
+
+    /// Persists or replaces a binary media blob for an existing draft note.
+    pub fn put_media(
+        &self,
+        note_id: i64,
+        kind: DraftMediaKind,
+        filename: &str,
+        data: &[u8],
+    ) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![note_id, kind.as_str(), filename, data],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a persisted binary media blob for `note_id` and `kind`, if present.
+    pub fn get_media(
+        &self,
+        note_id: i64,
+        kind: DraftMediaKind,
+    ) -> anyhow::Result<Option<StoredMedia>> {
+        let conn = self.conn.lock();
+        let res = conn
+            .query_row(
+                "SELECT filename, data FROM pending_note_media WHERE note_id = ?1 AND kind = ?2",
+                params![note_id, kind.as_str()],
+                |row| {
+                    Ok(StoredMedia {
+                        filename: row.get(0)?,
+                        data: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    /// Ensures a local file exists for UI preview/playback, materializing the persisted SQLite
+    /// blob into a cache file if present (or falling back to `fallback_path` when still on disk).
+    pub fn materialize_media_file(
+        &self,
+        note_id: i64,
+        kind: DraftMediaKind,
+        fallback_path: Option<&str>,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        if let Some(media) = self.get_media(note_id, kind)? {
+            let preview_dir = draft_preview_dir();
+            fs::create_dir_all(&preview_dir)?;
+            let default_name = match kind {
+                DraftMediaKind::Audio => "audio.mp3",
+                DraftMediaKind::Image => "image.bin",
+            };
+            let safe_name = sanitize_preview_filename(&media.filename, default_name);
+            let out_path = preview_dir.join(format!("draft_{note_id}_{}_{safe_name}", kind.as_str()));
+            let needs_write = match fs::metadata(&out_path) {
+                Ok(meta) => meta.len() != media.data.len() as u64,
+                Err(_) => true,
+            };
+            if needs_write {
+                fs::write(&out_path, &media.data)?;
+            }
+            return Ok(Some(out_path));
+        }
+
+        Ok(fallback_path
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && Path::new(p).is_file())
+            .map(PathBuf::from))
     }
 
     /// Serializes a [`TermDictionaryEntry`] and queues it as a draft for `profile`.
@@ -219,9 +447,12 @@ impl PendingNotesDb {
     pub fn list_all(&self) -> anyhow::Result<Vec<DraftNote>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, term, reading, definition, sentence, audio_path, image_path, tags_json, serialized_entry_json, profile
-             FROM pending_notes
-             ORDER BY id DESC",
+            "SELECT p.id, p.term, p.reading, p.definition, p.sentence, p.audio_path, p.image_path,
+                    p.tags_json, p.serialized_entry_json, p.profile,
+                    EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'audio'),
+                    EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'image')
+             FROM pending_notes p
+             ORDER BY p.id DESC",
         )?;
         let rows = stmt.query_map([], row_to_draft)?;
 
@@ -237,10 +468,13 @@ impl PendingNotesDb {
         let profile = normalize_profile(Some(profile));
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, term, reading, definition, sentence, audio_path, image_path, tags_json, serialized_entry_json, profile
-             FROM pending_notes
-             WHERE profile = ?1
-             ORDER BY id DESC",
+            "SELECT p.id, p.term, p.reading, p.definition, p.sentence, p.audio_path, p.image_path,
+                    p.tags_json, p.serialized_entry_json, p.profile,
+                    EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'audio'),
+                    EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'image')
+             FROM pending_notes p
+             WHERE p.profile = ?1
+             ORDER BY p.id DESC",
         )?;
         let rows = stmt.query_map(params![profile], row_to_draft)?;
 
@@ -268,11 +502,25 @@ impl PendingNotesDb {
         Ok(())
     }
 
-    /// Removes a draft by row ID.
+    /// Removes a draft by row ID (along with any persisted media blobs and preview cache files).
     pub fn delete(&self, id: i64) -> anyhow::Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM pending_notes WHERE id = ?1", params![id])?;
-        self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+        {
+            let conn = self.conn.lock();
+            conn.execute("DELETE FROM pending_note_media WHERE note_id = ?1", params![id])?;
+            conn.execute("DELETE FROM pending_notes WHERE id = ?1", params![id])?;
+            self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+        }
+
+        let preview_dir = draft_preview_dir();
+        if let Ok(entries) = fs::read_dir(&preview_dir) {
+            let prefix = format!("draft_{id}_");
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(&prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -625,6 +873,154 @@ mod tests {
         assert_eq!(db.count_for_profile("Default"), 1);
         assert_eq!(db.count_for_profile("Spanish"), 1);
         assert_eq!(db.count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_media_blobs_across_temp_file_deletion_and_cleans_up_on_delete() {
+        use super::DraftMediaKind;
+
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_draft_media_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("pending_notes.db");
+        let audio_src = dir.join("clip_999.mp3");
+        let image_src = dir.join("clip_999.webp");
+        let audio_bytes = b"FAKE_MP3_BYTES_FOR_SQLITE".to_vec();
+        let image_bytes = b"FAKE_WEBP_BYTES_FOR_SQLITE".to_vec();
+        std::fs::write(&audio_src, &audio_bytes).expect("write audio");
+        std::fs::write(&image_src, &image_bytes).expect("write image");
+
+        let db = PendingNotesDb::open(&db_path).expect("open db");
+        let id = db
+            .insert_payload(&DraftNotePayload {
+                term: "paradero".to_string(),
+                reading: String::new(),
+                definition: "whereabouts".to_string(),
+                sentence: Some("¿Se conoce ya su paradero?".to_string()),
+                audio_path: Some(audio_src.to_string_lossy().into_owned()),
+                image_path: Some(image_src.to_string_lossy().into_owned()),
+                tags: vec!["mpv".to_string(), "ep1_01:23".to_string()],
+                serialized_entry_json: None,
+                profile: Some("Spanish".to_string()),
+            })
+            .expect("insert payload");
+
+        // Simulate macOS wiping $TMPDIR after closing the app.
+        std::fs::remove_file(&audio_src).expect("delete original audio");
+        std::fs::remove_file(&image_src).expect("delete original image");
+        drop(db);
+
+        let reopened = PendingNotesDb::open(&db_path).expect("reopen db");
+        let listed = reopened.list_for_profile("Spanish").expect("list");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].has_audio_blob);
+        assert!(listed[0].has_image_blob);
+        assert!(listed[0].has_audio());
+        assert!(listed[0].has_image());
+
+        let stored_audio = reopened
+            .get_media(id, DraftMediaKind::Audio)
+            .expect("get audio")
+            .expect("audio exists");
+        assert_eq!(stored_audio.filename, "clip_999.mp3");
+        assert_eq!(stored_audio.data, audio_bytes);
+
+        let stored_image = reopened
+            .get_media(id, DraftMediaKind::Image)
+            .expect("get image")
+            .expect("image exists");
+        assert_eq!(stored_image.filename, "clip_999.webp");
+        assert_eq!(stored_image.data, image_bytes);
+
+        let preview_img = reopened
+            .materialize_media_file(id, DraftMediaKind::Image, listed[0].image_path.as_deref())
+            .expect("materialize image")
+            .expect("preview image path");
+        assert!(preview_img.is_file());
+        assert_eq!(std::fs::read(&preview_img).unwrap(), image_bytes);
+
+        let preview_aud = reopened
+            .materialize_media_file(id, DraftMediaKind::Audio, listed[0].audio_path.as_deref())
+            .expect("materialize audio")
+            .expect("preview audio path");
+        assert!(preview_aud.is_file());
+        assert_eq!(std::fs::read(&preview_aud).unwrap(), audio_bytes);
+
+        reopened.delete(id).expect("delete draft");
+        assert!(reopened.get_media(id, DraftMediaKind::Audio).unwrap().is_none());
+        assert!(reopened.get_media(id, DraftMediaKind::Image).unwrap().is_none());
+        assert!(!preview_img.exists());
+        assert!(!preview_aud.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backfills_existing_media_files_when_opening_legacy_db() {
+        use super::DraftMediaKind;
+
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_draft_backfill_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("pending_notes.db");
+        let img_src = dir.join("legacy_frame.jpg");
+        let img_bytes = b"LEGACY_JPG_BYTES".to_vec();
+        std::fs::write(&img_src, &img_bytes).expect("write legacy img");
+
+        {
+            let conn = Connection::open(&db_path).expect("open raw sqlite");
+            conn.execute(
+                "CREATE TABLE pending_notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    term TEXT NOT NULL,
+                    reading TEXT NOT NULL,
+                    definition TEXT NOT NULL,
+                    sentence TEXT,
+                    audio_path TEXT,
+                    image_path TEXT,
+                    tags_json TEXT NOT NULL,
+                    serialized_entry_json TEXT,
+                    profile TEXT NOT NULL DEFAULT 'Default'
+                )",
+                [],
+            )
+            .expect("create legacy table");
+            conn.execute(
+                "INSERT INTO pending_notes
+                    (term, reading, definition, sentence, audio_path, image_path, tags_json, serialized_entry_json, profile)
+                 VALUES (?1, '', 'def', NULL, NULL, ?2, '[\"mpv\"]', NULL, 'Spanish')",
+                rusqlite::params!["gota", img_src.to_string_lossy().as_ref()],
+            )
+            .expect("insert legacy row");
+        }
+
+        let db = PendingNotesDb::open(&db_path).expect("open and backfill");
+        std::fs::remove_file(&img_src).expect("delete original file after backfill");
+
+        let rows = db.list_for_profile("Spanish").expect("list");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].has_image_blob);
+        assert!(!rows[0].has_audio_blob);
+        let stored = db
+            .get_media(rows[0].id, DraftMediaKind::Image)
+            .expect("get backfilled image")
+            .expect("image blob present");
+        assert_eq!(stored.filename, "legacy_frame.jpg");
+        assert_eq!(stored.data, img_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

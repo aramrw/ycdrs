@@ -24,12 +24,12 @@ use gpui_kit::{
     px,
 };
 use rapidhash::HashSetExt as _;
-use yomichan_rs::anki::core::NoteBuildOptions;
+use yomichan_rs::anki::core::{InMemoryMedia, NoteBuildOptions};
 use yomichan_rs::settings::core::{AnkiField, AnkiTermFieldType, FieldIndex};
 use yomichan_rs::{TermDictionaryEntry, TermHeadword};
 
 use crate::FastHashSet;
-use crate::drafts::{DraftNote, PendingNotesDb};
+use crate::drafts::{DraftMediaKind, DraftNote, PendingNotesDb};
 use crate::service::SharedYomichan;
 use crate::toast::push_toast;
 use crate::ui_config::SharedUiSettings;
@@ -650,11 +650,34 @@ impl AnkiView {
                             continue;
                         }
 
+                        let audio_blob = drafts_db
+                            .get_media(draft.id, DraftMediaKind::Audio)
+                            .ok()
+                            .flatten();
+                        let image_blob = drafts_db
+                            .get_media(draft.id, DraftMediaKind::Image)
+                            .ok()
+                            .flatten();
+
                         let opts = NoteBuildOptions {
                             sentence: draft.sentence.clone(),
                             definition_override: definition_override.clone(),
-                            sentence_audio: draft.audio_path.as_ref().map(PathBuf::from),
-                            image: draft.image_path.as_ref().map(PathBuf::from),
+                            sentence_audio: audio_blob
+                                .is_none()
+                                .then(|| draft.audio_path.as_ref().map(PathBuf::from))
+                                .flatten(),
+                            sentence_audio_data: audio_blob.map(|m| InMemoryMedia {
+                                filename: m.filename,
+                                data: m.data,
+                            }),
+                            image: image_blob
+                                .is_none()
+                                .then(|| draft.image_path.as_ref().map(PathBuf::from))
+                                .flatten(),
+                            image_data: image_blob.map(|m| InMemoryMedia {
+                                filename: m.filename,
+                                data: m.data,
+                            }),
                             extra_tags: draft.tags.clone(),
                             allow_duplicates,
                             ..Default::default()

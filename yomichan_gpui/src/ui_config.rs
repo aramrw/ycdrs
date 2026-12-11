@@ -35,7 +35,13 @@ pub struct UiSettings {
     /// against AnkiConnect.
     #[serde(default = "default_true")]
     pub check_duplicates_on_open: bool,
-    /// Visual dictionary groups keyed by profile name.
+    /// Global visual dictionary groups shared across all profiles.
+    #[serde(default)]
+    pub global_dictionary_groups: Vec<DictGroup>,
+    /// Per-profile fold state (`profile -> group_id -> collapsed`).
+    #[serde(default)]
+    pub group_folds: BTreeMap<String, BTreeMap<String, bool>>,
+    /// Legacy per-profile dictionary groups (migrated into `global_dictionary_groups` on load).
     #[serde(default)]
     pub dictionary_groups: BTreeMap<String, Vec<DictGroup>>,
 }
@@ -45,9 +51,48 @@ impl Default for UiSettings {
         Self {
             queue_notes_by_default: true,
             check_duplicates_on_open: true,
+            global_dictionary_groups: Vec::new(),
+            group_folds: BTreeMap::new(),
             dictionary_groups: BTreeMap::new(),
         }
     }
+}
+
+fn migrate_legacy_groups(settings: &mut UiSettings) -> bool {
+    if !settings.global_dictionary_groups.is_empty() || settings.dictionary_groups.is_empty() {
+        return false;
+    }
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_members = std::collections::HashSet::new();
+
+    for (profile, groups) in &settings.dictionary_groups {
+        let profile_folds = settings.group_folds.entry(profile.clone()).or_default();
+        for group in groups {
+            profile_folds.insert(group.id.clone(), group.collapsed);
+            if !seen_ids.insert(group.id.clone()) {
+                continue;
+            }
+            let members: Vec<String> = group
+                .members
+                .iter()
+                .filter(|m| seen_members.insert((*m).clone()))
+                .cloned()
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            settings.global_dictionary_groups.push(DictGroup {
+                id: group.id.clone(),
+                name: group.name.clone(),
+                members,
+                collapsed: true,
+            });
+        }
+    }
+
+    settings.dictionary_groups.clear();
+    true
 }
 
 /// Canonical path to `ui_settings.toml` inside [`default_data_dir`].
@@ -67,14 +112,19 @@ impl Global for SharedUiSettings {}
 impl SharedUiSettings {
     pub fn load_or_default(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let settings = fs::read_to_string(&path)
+        let mut settings = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| toml::from_str::<UiSettings>(&raw).ok())
             .unwrap_or_default();
-        Self {
+        let migrated = migrate_legacy_groups(&mut settings);
+        let store = Self {
             path,
             inner: Arc::new(ArcSwap::from_pointee(settings)),
+        };
+        if migrated {
+            let _ = store.save();
         }
+        store
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -113,24 +163,36 @@ impl SharedUiSettings {
         self.update(|s| s.check_duplicates_on_open = val);
     }
 
-    /// Returns the visual dictionary groups configured for `profile`.
-    pub fn dictionary_groups(&self, profile: &str) -> Vec<DictGroup> {
-        self.inner
-            .load()
-            .dictionary_groups
-            .get(profile)
-            .cloned()
-            .unwrap_or_default()
+    /// Returns the global visual dictionary groups shared across all profiles.
+    pub fn global_dictionary_groups(&self) -> Vec<DictGroup> {
+        self.inner.load().global_dictionary_groups.clone()
     }
 
-    /// Replaces and persists the visual dictionary groups for `profile`.
-    pub fn set_dictionary_groups(&self, profile: &str, groups: Vec<DictGroup>) {
+    /// Replaces and persists the global visual dictionary groups.
+    pub fn set_global_dictionary_groups(&self, groups: Vec<DictGroup>) {
         self.update(|s| {
-            if groups.is_empty() {
-                s.dictionary_groups.remove(profile);
-            } else {
-                s.dictionary_groups.insert(profile.to_string(), groups);
-            }
+            s.global_dictionary_groups = groups;
+        });
+    }
+
+    /// Returns whether `group_id` is collapsed for `profile`, falling back to `default_collapsed`.
+    pub fn is_group_collapsed(&self, profile: &str, group_id: &str, default_collapsed: bool) -> bool {
+        self.inner
+            .load()
+            .group_folds
+            .get(profile)
+            .and_then(|m| m.get(group_id))
+            .copied()
+            .unwrap_or(default_collapsed)
+    }
+
+    /// Persists the fold state of `group_id` for `profile`.
+    pub fn set_group_collapsed(&self, profile: &str, group_id: &str, collapsed: bool) {
+        self.update(|s| {
+            s.group_folds
+                .entry(profile.to_string())
+                .or_default()
+                .insert(group_id.to_string(), collapsed);
         });
     }
 }
@@ -167,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_groups_roundtrip_and_survive_queue_toggle() {
+    fn dictionary_groups_roundtrip_and_fold_per_profile() {
         let dir = std::env::temp_dir().join(format!(
             "yomichan_ui_cfg_groups_test_{}",
             std::process::id()
@@ -179,23 +241,68 @@ mod tests {
         let groups = vec![
             DictGroup {
                 id: "group-1".to_string(),
-                name: "Bilingual".to_string(),
-                members: vec!["JMdict".to_string(), "Jitendex".to_string()],
+                name: "Spanish".to_string(),
+                members: vec!["wty-es-en".to_string()],
                 collapsed: true,
             },
             DictGroup {
                 id: "group-2".to_string(),
-                name: "Monolingual".to_string(),
-                members: vec!["大辞林".to_string()],
-                collapsed: false,
+                name: "German".to_string(),
+                members: vec!["wty-de-en".to_string()],
+                collapsed: true,
             },
         ];
-        store.set_dictionary_groups("Default", groups.clone());
+        store.set_global_dictionary_groups(groups.clone());
+        store.set_group_collapsed("Spanish", "group-1", false);
+        store.set_group_collapsed("German", "group-2", false);
         store.set_queue_notes_by_default(false);
 
         let reloaded = SharedUiSettings::load_or_default(&path);
         assert!(!reloaded.queue_notes_by_default());
-        assert_eq!(reloaded.dictionary_groups("Default"), groups);
+        assert_eq!(reloaded.global_dictionary_groups(), groups);
+        assert!(!reloaded.is_group_collapsed("Spanish", "group-1", true));
+        assert!(reloaded.is_group_collapsed("Spanish", "group-2", true));
+        assert!(reloaded.is_group_collapsed("German", "group-1", true));
+        assert!(!reloaded.is_group_collapsed("German", "group-2", true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_per_profile_groups_into_global_and_folds() {
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_ui_cfg_migrate_groups_{}",
+            std::process::id()
+        ));
+        let path = dir.join("ui_settings.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            &path,
+            r#"
+queue_notes_by_default = true
+
+[[dictionary_groups.Spanish]]
+id = "g-es"
+name = "Spanish"
+members = ["wty-es-en"]
+collapsed = false
+
+[[dictionary_groups.Spanish]]
+id = "g-de"
+name = "German"
+members = ["wty-de-en"]
+collapsed = true
+"#,
+        )
+        .expect("write legacy toml");
+
+        let store = SharedUiSettings::load_or_default(&path);
+        let global = store.global_dictionary_groups();
+        assert_eq!(global.len(), 2);
+        assert!(!store.is_group_collapsed("Spanish", "g-es", true));
+        assert!(store.is_group_collapsed("Spanish", "g-de", true));
+        assert!(store.is_group_collapsed("German", "g-es", true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

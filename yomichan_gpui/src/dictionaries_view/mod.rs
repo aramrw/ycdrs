@@ -236,9 +236,15 @@ impl DictionariesView {
         self.groups = self
             .ui_settings
             .as_ref()
-            .map(|u| u.dictionary_groups(&self.active_profile))
+            .map(|u| u.global_dictionary_groups())
             .unwrap_or_default();
         self.slots = reconcile_groups(&flat_titles, &mut self.groups);
+        if let Some(ui) = &self.ui_settings {
+            for group in &mut self.groups {
+                group.collapsed =
+                    ui.is_group_collapsed(&self.active_profile, &group.id, group.collapsed);
+            }
+        }
 
         if let Some(gid) = &self.modal_group_id {
             if !self.groups.iter().any(|g| &g.id == gid) {
@@ -252,7 +258,7 @@ impl DictionariesView {
 
     fn persist_groups_only(&self) {
         if let Some(ui) = &self.ui_settings {
-            ui.set_dictionary_groups(&self.active_profile, self.groups.clone());
+            ui.set_global_dictionary_groups(self.groups.clone());
         }
     }
 
@@ -711,7 +717,9 @@ impl DictionariesView {
     pub(super) fn toggle_group_collapsed(&mut self, group_id: &str, cx: &mut Context<Self>) {
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
             group.collapsed = !group.collapsed;
-            self.persist_groups_only();
+            if let Some(ui) = &self.ui_settings {
+                ui.set_group_collapsed(&self.active_profile, group_id, group.collapsed);
+            }
             cx.notify();
         }
     }

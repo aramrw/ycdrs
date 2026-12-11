@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +27,7 @@ use yomichan_rs::TermDictionaryEntry;
 
 use crate::FastHashSet;
 use crate::css::DomNode;
+use crate::drafts::DraftMediaKind;
 use crate::glossary::{
     OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry, render_styled_glossary_entry,
 };
@@ -45,6 +46,8 @@ pub(crate) struct DraftModalState {
     pub parsed_doms: Option<Arc<Vec<Vec<Vec<Vec<DomNode>>>>>>,
     pub stylesheets: Arc<StylesheetMap>,
     pub expanded_details: FastHashSet<String>,
+    pub preview_image_path: Option<PathBuf>,
+    pub preview_audio_path: Option<PathBuf>,
     pub focus_handle: FocusHandle,
     pub is_playing_audio: bool,
     audio_child: Arc<Mutex<Option<Child>>>,
@@ -118,6 +121,16 @@ impl AnkiView {
             .as_ref()
             .map(|entry| parse_outcome_doms(std::slice::from_ref(entry)));
         let stylesheets = self.ycd.load_compiled_stylesheets();
+        let preview_image_path = self
+            .drafts_db
+            .materialize_media_file(id, DraftMediaKind::Image, draft.image_path.as_deref())
+            .ok()
+            .flatten();
+        let preview_audio_path = self
+            .drafts_db
+            .materialize_media_file(id, DraftMediaKind::Audio, draft.audio_path.as_deref())
+            .ok()
+            .flatten();
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -130,6 +143,8 @@ impl AnkiView {
             parsed_doms,
             stylesheets,
             expanded_details: FastHashSet::new(),
+            preview_image_path,
+            preview_audio_path,
             focus_handle,
             is_playing_audio: false,
             audio_child: Arc::new(Mutex::new(None)),
@@ -297,13 +312,6 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
     if exists_in_anki {
         top_left = top_left.child(Tag::color(ColorName::Green).small().child("In Anki"));
     }
-    for tag in &draft.tags {
-        top_left = top_left.child(
-            Tag::secondary()
-                .small()
-                .child(SharedString::from(tag.clone())),
-        );
-    }
 
     let top_bar = h_flex()
         .w_full()
@@ -366,16 +374,11 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
                 .child(div().w_full().child(Input::new(&modal.term_input))),
         );
 
-    let image_path = draft
-        .image_path
-        .as_deref()
-        .filter(|p| Path::new(p).is_file())
-        .map(PathBuf::from);
-    let audio_path = draft
-        .audio_path
-        .as_deref()
-        .filter(|p| Path::new(p).is_file())
-        .map(ToOwned::to_owned);
+    let image_path = modal.preview_image_path.clone();
+    let audio_path = modal
+        .preview_audio_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
     let is_playing = modal.is_playing_audio;
 
     let mut media_sentence_row = h_flex().w_full().items_start().gap_3();
@@ -545,7 +548,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         .w_full()
         .flex_1()
         .min_h(px(110.0))
-        .max_h(px(260.0))
+        .max_h(px(230.0))
         .p_3()
         .rounded_lg()
         .border_1()
@@ -554,10 +557,48 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         .overflow_y_scrollbar()
         .child(def_content);
 
+    let tags_box = div()
+        .w_full()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(border)
+        .bg(secondary)
+        .child(if draft.tags.is_empty() {
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("No tags")
+                .into_any_element()
+        } else {
+            let mut row = h_flex().w_full().flex_wrap().items_center().gap_1p5();
+            for tag in &draft.tags {
+                row = row.child(
+                    Tag::secondary()
+                        .small()
+                        .child(SharedString::from(tag.clone())),
+                );
+            }
+            row.into_any_element()
+        });
+
+    let tags_section = v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(muted)
+                .child("Tags"),
+        )
+        .child(tags_box);
+
     let dialog = v_flex()
         .id("draft-modal-card")
         .w(px(660.0))
-        .max_h(px(680.0))
+        .max_h(px(720.0))
         .rounded_xl()
         .border_1()
         .border_color(border)
@@ -572,6 +613,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         .child(word_card)
         .child(media_sentence_row)
         .child(def_card)
+        .child(tags_section)
         .child(
             div()
                 .text_xs()

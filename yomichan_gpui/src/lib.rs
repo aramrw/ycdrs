@@ -27,8 +27,8 @@ pub mod ui_config;
 pub use anki_view::{AnkiView, AnkiViewEvent};
 pub use dictionaries_view::{DictionariesView, DictionariesViewEvent};
 pub use drafts::{
-    DraftNote, PendingNotesDb, default_data_dir, default_db_path, default_drafts_path,
-    default_extensions_dir,
+    DraftMediaKind, DraftNote, PendingNotesDb, StoredMedia, default_data_dir, default_db_path,
+    default_drafts_path, default_extensions_dir,
 };
 pub use extension::{
     ExtensionAction, ExtensionMode, ExternalExtensionManifest, HostContext, YomichanPageExtension,
