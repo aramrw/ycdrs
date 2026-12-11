@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use yomichan_rs::anki::core::NoteBuildOptions;
 
+use crate::drafts::SharedLastMinedTarget;
 use crate::lookup_view::MineMode;
 use crate::service::LookupOutcome;
 use crate::toast::push_toast;
@@ -78,6 +79,7 @@ impl SearchView {
     ) {
         let ycd = self.ycd.clone();
         let drafts_db = self.drafts_db.clone();
+        let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
         let profile = self.ycd.active_profile_name();
         let queue_default = self
             .ui_settings
@@ -112,13 +114,18 @@ impl SearchView {
                                 None,
                                 &profile,
                             ) {
-                                Ok(_) => (
-                                    Ok("Saved".to_string()),
-                                    true,
-                                    false,
-                                    "Saved note to Drafts.".to_string(),
-                                    false,
-                                ),
+                                Ok(id) => {
+                                    if let Some(ref tracker) = last_mined {
+                                        tracker.set_draft(id, &profile);
+                                    }
+                                    (
+                                        Ok("Saved".to_string()),
+                                        true,
+                                        false,
+                                        "Saved note to Drafts.".to_string(),
+                                        false,
+                                    )
+                                }
                                 Err(e) => (
                                     Err(format!("Draft err: {e}")),
                                     false,
@@ -137,13 +144,20 @@ impl SearchView {
                             let guard = ycd.0.read();
                             let anki = guard.anki();
                             match anki.build_note(&entry, &opts).and_then(|n| anki.add_notes(&[n])) {
-                                Ok(_) => (
-                                    Ok("Added".to_string()),
-                                    false,
-                                    true,
-                                    "Added duplicate note to Anki.".to_string(),
-                                    false,
-                                ),
+                                Ok(ids) => {
+                                    if let (Some(tracker), Some(nid)) =
+                                        (last_mined.as_ref(), ids.first().copied().flatten())
+                                    {
+                                        tracker.set_anki_note(nid as i64);
+                                    }
+                                    (
+                                        Ok("Added".to_string()),
+                                        false,
+                                        true,
+                                        "Added duplicate note to Anki.".to_string(),
+                                        false,
+                                    )
+                                }
                                 Err(err) => (
                                     Err(err.to_string()),
                                     false,
@@ -163,13 +177,18 @@ impl SearchView {
                                         None,
                                         &profile,
                                     ) {
-                                        Ok(_) => (
-                                            Ok("Saved".to_string()),
-                                            true,
-                                            false,
-                                            "Saved note to Drafts.".to_string(),
-                                            false,
-                                        ),
+                                        Ok(id) => {
+                                            if let Some(ref tracker) = last_mined {
+                                                tracker.set_draft(id, &profile);
+                                            }
+                                            (
+                                                Ok("Saved".to_string()),
+                                                true,
+                                                false,
+                                                "Saved note to Drafts.".to_string(),
+                                                false,
+                                            )
+                                        }
                                         Err(e) => (
                                             Err(format!("Draft err: {e}")),
                                             false,
@@ -182,13 +201,20 @@ impl SearchView {
                             }
 
                             match ycd.0.read().anki().add_entry(&entry, sentence.as_deref()) {
-                                Ok(_) => (
-                                    Ok("Added".to_string()),
-                                    false,
-                                    true,
-                                    "Added note to Anki.".to_string(),
-                                    false,
-                                ),
+                                Ok(ids) => {
+                                    if let (Some(tracker), Some(&nid)) =
+                                        (last_mined.as_ref(), ids.first())
+                                    {
+                                        tracker.set_anki_note(nid as i64);
+                                    }
+                                    (
+                                        Ok("Added".to_string()),
+                                        false,
+                                        true,
+                                        "Added note to Anki.".to_string(),
+                                        false,
+                                    )
+                                }
                                 Err(err) => {
                                     if let Some(drafts) = drafts_db {
                                         match drafts.insert_entry(
@@ -198,15 +224,20 @@ impl SearchView {
                                             None,
                                             &profile,
                                         ) {
-                                            Ok(_) => (
-                                                Ok("Drafted".to_string()),
-                                                true,
-                                                false,
-                                                format!(
-                                                    "Anki unavailable ({err}); saved to Drafts."
-                                                ),
-                                                false,
-                                            ),
+                                            Ok(id) => {
+                                                if let Some(ref tracker) = last_mined {
+                                                    tracker.set_draft(id, &profile);
+                                                }
+                                                (
+                                                    Ok("Drafted".to_string()),
+                                                    true,
+                                                    false,
+                                                    format!(
+                                                        "Anki unavailable ({err}); saved to Drafts."
+                                                    ),
+                                                    false,
+                                                )
+                                            }
                                             Err(e) => (
                                                 Err(format!("{err} (draft err: {e})")),
                                                 false,

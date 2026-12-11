@@ -1,12 +1,15 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::mpsc as async_mpsc;
 use yomichan_gpui::{
-    LookupOutcome, PendingNotesDb, SharedYomichan, drafts::payload_from_entry,
-    lookup_at_byte_offset, lookup_text, snap_byte_offset_to_word_start,
+    LastMinedTarget, LookupOutcome, PendingNotesDb, SharedLastMinedTarget, SharedUiSettings,
+    SharedYomichan, drafts::payload_from_entry, lookup_at_byte_offset, lookup_text,
+    snap_byte_offset_to_word_start,
 };
 use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor, encode_entries};
+use yomichan_rs::anki::NoteUpdateOptions;
 
 pub(crate) enum HostUiEvent {
     OpenSearch {
@@ -38,6 +41,8 @@ pub(crate) fn handle_ipc_request(
     req: IpcRequest,
     ycd: &SharedYomichan,
     drafts: &PendingNotesDb,
+    ui_settings: &SharedUiSettings,
+    last_mined: &SharedLastMinedTarget,
     ui_tx: &async_mpsc::UnboundedSender<HostUiEvent>,
     popup_active: &Arc<AtomicBool>,
 ) -> IpcResponse {
@@ -192,9 +197,10 @@ pub(crate) fn handle_ipc_request(
                     }
                 }
             }
-            draft.profile = Some(target_profile);
+            draft.profile = Some(target_profile.clone());
             match drafts.insert_payload(&draft) {
                 Ok(id) => {
+                    last_mined.set_draft(id, &target_profile);
                     let _ = ui_tx.send(HostUiEvent::RefreshDrafts);
                     IpcResponse::DraftQueued { id }
                 }
@@ -203,6 +209,143 @@ pub(crate) fn handle_ipc_request(
                 },
             }
         }
+        IpcRequest::UpdateLastCard {
+            sentence,
+            audio_path,
+            image_path,
+            tags,
+            profile,
+        } => handle_update_last_card(
+            sentence,
+            audio_path,
+            image_path,
+            tags,
+            profile,
+            ycd,
+            drafts,
+            ui_settings,
+            last_mined,
+            ui_tx,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_update_last_card(
+    sentence: Option<String>,
+    audio_path: Option<String>,
+    image_path: Option<String>,
+    tags: Vec<String>,
+    profile: Option<String>,
+    ycd: &SharedYomichan,
+    drafts: &PendingNotesDb,
+    ui_settings: &SharedUiSettings,
+    last_mined: &SharedLastMinedTarget,
+    ui_tx: &async_mpsc::UnboundedSender<HostUiEvent>,
+) -> IpcResponse {
+    let target_profile = profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| ycd.active_profile_name());
+
+    let try_update_draft = |id: i64| -> Option<IpcResponse> {
+        match drafts.update_media_and_sentence(
+            id,
+            sentence.as_deref(),
+            audio_path.as_deref(),
+            image_path.as_deref(),
+            &tags,
+        ) {
+            Ok(Some(term)) => {
+                last_mined.set_draft(id, &target_profile);
+                let _ = ui_tx.send(HostUiEvent::RefreshDrafts);
+                Some(IpcResponse::CardUpdated {
+                    target: "draft".to_string(),
+                    id,
+                    term,
+                })
+            }
+            Ok(None) => None,
+            Err(err) => Some(IpcResponse::Error {
+                message: err.to_string(),
+            }),
+        }
+    };
+
+    let update_anki_note = |note_id: isize| -> IpcResponse {
+        let opts = NoteUpdateOptions {
+            sentence: sentence.clone(),
+            sentence_audio: audio_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            image: image_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            extra_tags: tags.clone(),
+            ..Default::default()
+        };
+        match ycd
+            .0
+            .read()
+            .anki()
+            .update_note_media_and_sentence(note_id, &opts)
+        {
+            Ok(()) => {
+                last_mined.set_anki_note(note_id as i64);
+                IpcResponse::CardUpdated {
+                    target: "anki".to_string(),
+                    id: note_id as i64,
+                    term: String::new(),
+                }
+            }
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        }
+    };
+
+    match last_mined.get() {
+        Some(LastMinedTarget::Draft { id, profile: p }) if p == target_profile => {
+            if let Some(resp) = try_update_draft(id) {
+                return resp;
+            }
+        }
+        Some(LastMinedTarget::AnkiNote { note_id }) => {
+            return update_anki_note(note_id as isize);
+        }
+        _ => {}
+    }
+
+    if ui_settings.queue_notes_by_default() {
+        match drafts.latest_id_for_profile(&target_profile) {
+            Ok(Some(id)) => {
+                if let Some(resp) = try_update_draft(id) {
+                    return resp;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return IpcResponse::Error {
+                    message: err.to_string(),
+                };
+            }
+        }
+    }
+
+    match ycd.0.read().anki().find_latest_note_id() {
+        Ok(Some(note_id)) => update_anki_note(note_id),
+        Ok(None) => IpcResponse::Error {
+            message: "No recent draft or Anki card found to update.".to_string(),
+        },
+        Err(err) => IpcResponse::Error {
+            message: err.to_string(),
+        },
     }
 }
 

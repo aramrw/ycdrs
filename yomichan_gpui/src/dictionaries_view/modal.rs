@@ -355,6 +355,7 @@ pub fn render_group_modal(
 
     div()
         .id("group-modal-backdrop")
+        .occlude()
         .absolute()
         .inset_0()
         .flex()
@@ -378,6 +379,9 @@ pub fn render_group_modal(
                 this.close_group_modal(cx);
             }),
         )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(dialog)
         .into_any_element()
 }

@@ -20,8 +20,8 @@ use tokio::sync::mpsc as async_mpsc;
 use tracing_subscriber::EnvFilter;
 use yomichan_gpui::{
     AppShell, PendingNotesDb, PopupCallbacks, PopupController, SharedExtensionsManager,
-    SharedUiSettings, SharedYomichan, default_db_path, default_drafts_path, default_extensions_dir,
-    default_ui_settings_path,
+    SharedLastMinedTarget, SharedUiSettings, SharedYomichan, default_db_path, default_drafts_path,
+    default_extensions_dir, default_ui_settings_path,
 };
 use yomichan_ipc::{IpcServer, default_ipc_addr};
 
@@ -121,6 +121,7 @@ fn main() -> anyhow::Result<()> {
     let ycd = SharedYomichan::open(&db_path)?;
     let drafts = PendingNotesDb::open(&drafts_path)?;
     let ui_settings = SharedUiSettings::load_or_default(default_ui_settings_path());
+    let last_mined = SharedLastMinedTarget::new();
     let ipc_addr = cli.ipc_addr.clone();
 
     let (ui_tx, mut ui_rx) = async_mpsc::unbounded_channel::<HostUiEvent>();
@@ -129,12 +130,22 @@ fn main() -> anyhow::Result<()> {
     let _ipc_server = if !cli.no_ipc {
         let ycd_srv = ycd.clone();
         let drafts_srv = drafts.clone();
+        let ui_settings_srv = ui_settings.clone();
+        let last_mined_srv = last_mined.clone();
         let ui_tx_srv = ui_tx.clone();
         let popup_active = popup.active_flag();
         match IpcServer::start(
             &ipc_addr,
             Arc::new(move |req| {
-                handle_ipc_request(req, &ycd_srv, &drafts_srv, &ui_tx_srv, &popup_active)
+                handle_ipc_request(
+                    req,
+                    &ycd_srv,
+                    &drafts_srv,
+                    &ui_settings_srv,
+                    &last_mined_srv,
+                    &ui_tx_srv,
+                    &popup_active,
+                )
             }),
         ) {
             Ok(srv) => Some(srv),
@@ -183,6 +194,7 @@ fn main() -> anyhow::Result<()> {
         cx.set_global(ycd.clone());
         cx.set_global(drafts.clone());
         cx.set_global(ui_settings.clone());
+        cx.set_global(last_mined.clone());
         cx.set_global(ext_mgr_app.clone());
 
         {

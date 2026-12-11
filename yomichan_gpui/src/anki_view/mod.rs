@@ -29,7 +29,7 @@ use yomichan_rs::settings::core::{AnkiField, AnkiTermFieldType, FieldIndex};
 use yomichan_rs::{TermDictionaryEntry, TermHeadword};
 
 use crate::FastHashSet;
-use crate::drafts::{DraftMediaKind, DraftNote, PendingNotesDb};
+use crate::drafts::{DraftMediaKind, DraftNote, PendingNotesDb, SharedLastMinedTarget};
 use crate::service::SharedYomichan;
 use crate::toast::push_toast;
 use crate::ui_config::SharedUiSettings;
@@ -574,6 +574,7 @@ impl AnkiView {
 
         let ycd = self.ycd.clone();
         let drafts_db = self.drafts_db.clone();
+        let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
         self.busy = true;
         cx.notify();
 
@@ -688,7 +689,10 @@ impl AnkiView {
                             .and_then(|note| anki.add_notes(&[note]))
                         {
                             Ok(ids) => {
-                                if ids.first().copied().flatten().is_some() {
+                                if let Some(nid) = ids.first().copied().flatten() {
+                                    if let Some(ref tracker) = last_mined {
+                                        tracker.set_anki_note(nid as i64);
+                                    }
                                     let _ = drafts_db.delete(draft.id);
                                     pushed += 1;
                                     added_ids.push(draft.id);
@@ -786,6 +790,9 @@ impl AnkiView {
             self.close_draft_modal(cx);
         }
         let _ = self.drafts_db.delete(id);
+        if let Some(tracker) = cx.try_global::<SharedLastMinedTarget>() {
+            tracker.clear_if_draft(id);
+        }
         self.reload_drafts();
         push_toast(window, cx, Notification::info("Removed draft note."));
         cx.emit(AnkiViewEvent::DraftsChanged);

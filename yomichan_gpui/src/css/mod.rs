@@ -7,4 +7,4 @@ pub mod renderer;
 
 pub use dom::{DomNode, ElementNode, parse_html};
 pub use parser::{Stylesheet, parse_stylesheet};
-pub use renderer::render_styled_dom;
+pub use renderer::{render_styled_dom, render_styled_dom_with_order};

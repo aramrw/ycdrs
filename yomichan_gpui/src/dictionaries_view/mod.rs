@@ -26,6 +26,7 @@ use rapidhash::HashMapExt as _;
 use tokio::sync::mpsc as async_mpsc;
 use yomichan_rs::database::DictionarySummary;
 use yomichan_rs::database::dictionary_importer::ImportProgress;
+use yomichan_rs::translator::types::FindTermsSortOrder;
 
 use crate::service::SharedYomichan;
 use crate::toast::push_toast;
@@ -147,8 +148,10 @@ pub struct DictionariesView {
     ycd: SharedYomichan,
     ui_settings: Option<SharedUiSettings>,
     active_profile: String,
-    summaries: Vec<DictionarySummary>,
-    enabled_map: FastHashMap<String, bool>,
+    pub(super) summaries: Vec<DictionarySummary>,
+    pub(super) enabled_map: FastHashMap<String, bool>,
+    pub(super) sort_frequency_dictionary: Option<String>,
+    pub(super) sort_frequency_dictionary_order: FindTermsSortOrder,
     groups: Vec<DictGroup>,
     slots: Vec<TopSlot>,
     hover_gen: u64,
@@ -172,6 +175,8 @@ impl DictionariesView {
             active_profile: "Default".to_string(),
             summaries: Vec::new(),
             enabled_map: FastHashMap::new(),
+            sort_frequency_dictionary: None,
+            sort_frequency_dictionary_order: FindTermsSortOrder::Ascending,
             groups: Vec::new(),
             slots: Vec::new(),
             hover_gen: 0,
@@ -209,7 +214,7 @@ impl DictionariesView {
         }
 
         let mut summaries = guard.dictionary_summaries().unwrap_or_default();
-        let (profile_order, enabled_map) = guard
+        let (profile_order, enabled_map, sort_freq_dict, sort_freq_order) = guard
             .with_profile(|p| {
                 let order: Vec<String> = p.dictionaries().keys().cloned().collect();
                 let enabled: FastHashMap<String, bool> = p
@@ -217,9 +222,21 @@ impl DictionariesView {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.enabled))
                     .collect();
-                (order, enabled)
+                (
+                    order,
+                    enabled,
+                    p.options().general.sort_frequency_dictionary.clone(),
+                    p.options().general.sort_frequency_dictionary_order,
+                )
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|_| {
+                (
+                    Vec::new(),
+                    FastHashMap::new(),
+                    None,
+                    FindTermsSortOrder::Ascending,
+                )
+            });
 
         if !profile_order.is_empty() {
             let mut pos: FastHashMap<&str, usize> = FastHashMap::with_capacity(profile_order.len());
@@ -231,6 +248,8 @@ impl DictionariesView {
 
         self.summaries = summaries;
         self.enabled_map = enabled_map;
+        self.sort_frequency_dictionary = sort_freq_dict;
+        self.sort_frequency_dictionary_order = sort_freq_order;
 
         let flat_titles: Vec<String> = self.summaries.iter().map(|s| s.title.clone()).collect();
         self.groups = self
@@ -743,6 +762,15 @@ impl DictionariesView {
             self.enabled_map.insert(name.clone(), enabled);
         }
 
+        let clear_sort_freq = !enabled
+            && self
+                .sort_frequency_dictionary
+                .as_ref()
+                .is_some_and(|sel| members.iter().any(|m| m == sel));
+        if clear_sort_freq {
+            self.sort_frequency_dictionary = None;
+        }
+
         {
             let guard = self.ycd.0.read();
             let _ = guard.with_profile_mut(|p| {
@@ -754,6 +782,9 @@ impl DictionariesView {
                             yomichan_rs::settings::core::DictionaryOptions::new(name.clone())
                         });
                     entry.enabled = enabled;
+                }
+                if clear_sort_freq {
+                    p.options_mut().general.sort_frequency_dictionary = None;
                 }
             });
             let _ = guard.save_settings();
@@ -1022,6 +1053,12 @@ impl DictionariesView {
         let ycd = self.ycd.clone();
         self.enabled_map.insert(name.clone(), enabled);
 
+        let clear_sort_freq =
+            !enabled && self.sort_frequency_dictionary.as_deref() == Some(name.as_str());
+        if clear_sort_freq {
+            self.sort_frequency_dictionary = None;
+        }
+
         {
             let guard = ycd.0.read();
             let _ = guard.with_profile_mut(|p| {
@@ -1032,7 +1069,40 @@ impl DictionariesView {
                         yomichan_rs::settings::core::DictionaryOptions::new(name.clone())
                     });
                 entry.enabled = enabled;
+                if clear_sort_freq {
+                    p.options_mut().general.sort_frequency_dictionary = None;
+                }
             });
+            let _ = guard.save_settings();
+        }
+        cx.emit(DictionariesViewEvent::Changed);
+        cx.notify();
+    }
+
+    pub(super) fn set_sort_frequency_dictionary(
+        &mut self,
+        dict: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_frequency_dictionary = dict.clone();
+        {
+            let guard = self.ycd.0.read();
+            let _ = guard.set_sort_frequency_dictionary(dict);
+            let _ = guard.save_settings();
+        }
+        cx.emit(DictionariesViewEvent::Changed);
+        cx.notify();
+    }
+
+    pub(super) fn set_sort_frequency_dictionary_order(
+        &mut self,
+        order: FindTermsSortOrder,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_frequency_dictionary_order = order;
+        {
+            let guard = self.ycd.0.read();
+            let _ = guard.set_sort_frequency_dictionary_order(order);
             let _ = guard.save_settings();
         }
         cx.emit(DictionariesViewEvent::Changed);

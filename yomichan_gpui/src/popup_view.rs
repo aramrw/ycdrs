@@ -25,7 +25,7 @@ use yomichan_rs::anki::core::NoteBuildOptions;
 
 use crate::FastHashSet;
 
-use crate::drafts::PendingNotesDb;
+use crate::drafts::{PendingNotesDb, SharedLastMinedTarget};
 use crate::lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
 use crate::service::{LookupOutcome, SharedYomichan, lookup_text};
 use crate::ui_config::SharedUiSettings;
@@ -132,6 +132,7 @@ impl DictionaryPopupView {
 
                 let ycd = this.ycd.clone();
                 let drafts = this.drafts.clone();
+                let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
                 let profile = this.ycd.active_profile_name();
                 let on_drafts_changed = this.callbacks.on_drafts_changed.clone();
                 let queue_default = this.ui_settings.queue_notes_by_default();
@@ -159,7 +160,12 @@ impl DictionaryPopupView {
                                         None,
                                         &profile,
                                     ) {
-                                        Ok(_) => ("Saved".to_string(), false, true),
+                                        Ok(id) => {
+                                            if let Some(ref tracker) = last_mined {
+                                                tracker.set_draft(id, &profile);
+                                            }
+                                            ("Saved".to_string(), false, true)
+                                        }
                                         Err(derr) => (format!("Draft err: {derr}"), false, false),
                                     },
                                     MineMode::AddDuplicateToAnki => {
@@ -174,7 +180,15 @@ impl DictionaryPopupView {
                                             .build_note(&entry, &opts)
                                             .and_then(|n| anki.add_notes(&[n]))
                                         {
-                                            Ok(_) => ("Added".to_string(), true, false),
+                                            Ok(ids) => {
+                                                if let (Some(tracker), Some(nid)) = (
+                                                    last_mined.as_ref(),
+                                                    ids.first().copied().flatten(),
+                                                ) {
+                                                    tracker.set_anki_note(nid as i64);
+                                                }
+                                                ("Added".to_string(), true, false)
+                                            }
                                             Err(err) => (format!("Err: {err}"), false, false),
                                         }
                                     }
@@ -187,7 +201,12 @@ impl DictionaryPopupView {
                                                 None,
                                                 &profile,
                                             ) {
-                                                Ok(_) => ("Saved".to_string(), false, true),
+                                                Ok(id) => {
+                                                    if let Some(ref tracker) = last_mined {
+                                                        tracker.set_draft(id, &profile);
+                                                    }
+                                                    ("Saved".to_string(), false, true)
+                                                }
                                                 Err(derr) => {
                                                     (format!("Draft err: {derr}"), false, false)
                                                 }
@@ -199,7 +218,14 @@ impl DictionaryPopupView {
                                             .anki()
                                             .add_entry(&entry, sentence.as_deref())
                                         {
-                                            Ok(_) => ("Added".to_string(), true, false),
+                                            Ok(ids) => {
+                                                if let (Some(tracker), Some(&nid)) =
+                                                    (last_mined.as_ref(), ids.first())
+                                                {
+                                                    tracker.set_anki_note(nid as i64);
+                                                }
+                                                ("Added".to_string(), true, false)
+                                            }
                                             Err(err) => match drafts.insert_entry(
                                                 &entry,
                                                 sentence.as_deref(),
@@ -207,7 +233,12 @@ impl DictionaryPopupView {
                                                 None,
                                                 &profile,
                                             ) {
-                                                Ok(_) => ("Drafted".to_string(), false, true),
+                                                Ok(id) => {
+                                                    if let Some(ref tracker) = last_mined {
+                                                        tracker.set_draft(id, &profile);
+                                                    }
+                                                    ("Drafted".to_string(), false, true)
+                                                }
                                                 Err(derr) => (
                                                     format!("Err: {err} / {derr}"),
                                                     false,

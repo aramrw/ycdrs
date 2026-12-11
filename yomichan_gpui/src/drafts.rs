@@ -89,6 +89,49 @@ pub struct StoredMedia {
     pub data: Vec<u8>,
 }
 
+/// Identifies the most recently mined note or draft so external extensions can attach media to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LastMinedTarget {
+    Draft { id: i64, profile: String },
+    AnkiNote { note_id: i64 },
+}
+
+/// Thread-safe GPUI global tracking the most recently added draft or Anki note.
+#[derive(Clone, Default)]
+pub struct SharedLastMinedTarget(Arc<Mutex<Option<LastMinedTarget>>>);
+
+impl Global for SharedLastMinedTarget {}
+
+impl SharedLastMinedTarget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_draft(&self, id: i64, profile: impl Into<String>) {
+        let mut guard = self.0.lock();
+        *guard = Some(LastMinedTarget::Draft {
+            id,
+            profile: normalize_profile(Some(&profile.into())).to_string(),
+        });
+    }
+
+    pub fn set_anki_note(&self, note_id: i64) {
+        let mut guard = self.0.lock();
+        *guard = Some(LastMinedTarget::AnkiNote { note_id });
+    }
+
+    pub fn get(&self) -> Option<LastMinedTarget> {
+        self.0.lock().clone()
+    }
+
+    pub fn clear_if_draft(&self, id: i64) {
+        let mut guard = self.0.lock();
+        if matches!(guard.as_ref(), Some(LastMinedTarget::Draft { id: cur, .. }) if *cur == id) {
+            *guard = None;
+        }
+    }
+}
+
 /// Persisted draft Anki note queued when AnkiConnect is offline or mined from an extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftNote {
@@ -500,6 +543,114 @@ impl PendingNotesDb {
         )?;
         self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
         Ok(())
+    }
+
+    /// Returns the newest draft row ID for `profile`, if any.
+    pub fn latest_id_for_profile(&self, profile: &str) -> anyhow::Result<Option<i64>> {
+        let profile = normalize_profile(Some(profile));
+        let conn = self.conn.lock();
+        let id = conn
+            .query_row(
+                "SELECT id FROM pending_notes WHERE profile = ?1 ORDER BY id DESC LIMIT 1",
+                params![profile],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    /// Updates an existing draft's sentence, media blobs/paths, and tags in place.
+    ///
+    /// Preserves existing values when incoming fields are `None` or empty, and returns
+    /// `Ok(Some(term))` if the draft row exists or `Ok(None)` if not found.
+    pub fn update_media_and_sentence(
+        &self,
+        id: i64,
+        sentence: Option<&str>,
+        audio_path: Option<&str>,
+        image_path: Option<&str>,
+        extra_tags: &[String],
+    ) -> anyhow::Result<Option<String>> {
+        let clean_audio_path = audio_path.map(str::trim).filter(|s| !s.is_empty());
+        let clean_image_path = image_path.map(str::trim).filter(|s| !s.is_empty());
+        let audio_media = read_media_from_path(clean_audio_path, "audio.mp3");
+        let image_media = read_media_from_path(clean_image_path, "image.bin");
+
+        let term = {
+            let conn = self.conn.lock();
+            let existing: Option<(String, Option<String>, Option<String>, Option<String>, String)> =
+                conn.query_row(
+                    "SELECT term, sentence, audio_path, image_path, tags_json
+                     FROM pending_notes
+                     WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()?;
+            let Some((term, prev_sentence, prev_audio_path, prev_image_path, tags_raw)) = existing
+            else {
+                return Ok(None);
+            };
+
+            let next_sentence = sentence
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or(prev_sentence);
+            let next_audio_path = clean_audio_path.map(ToOwned::to_owned).or(prev_audio_path);
+            let next_image_path = clean_image_path.map(ToOwned::to_owned).or(prev_image_path);
+
+            let mut merged_tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            for tag in extra_tags {
+                let trimmed = tag.trim();
+                if !trimmed.is_empty() && !merged_tags.iter().any(|t| t == trimmed) {
+                    merged_tags.push(trimmed.to_string());
+                }
+            }
+            let tags_json = serde_json::to_string(&merged_tags)?;
+
+            conn.execute(
+                "UPDATE pending_notes
+                 SET sentence = ?1, audio_path = ?2, image_path = ?3, tags_json = ?4
+                 WHERE id = ?5",
+                params![next_sentence, next_audio_path, next_image_path, tags_json, id],
+            )?;
+
+            if let Some(media) = audio_media.as_ref() {
+                conn.execute(
+                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, DraftMediaKind::Audio.as_str(), media.filename, media.data],
+                )?;
+            }
+            if let Some(media) = image_media.as_ref() {
+                conn.execute(
+                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, DraftMediaKind::Image.as_str(), media.filename, media.data],
+                )?;
+            }
+            term
+        };
+
+        if audio_media.is_some() || image_media.is_some() {
+            let preview_dir = draft_preview_dir();
+            if let Ok(entries) = fs::read_dir(&preview_dir) {
+                let audio_prefix = format!("draft_{id}_{}_", DraftMediaKind::Audio.as_str());
+                let image_prefix = format!("draft_{id}_{}_", DraftMediaKind::Image.as_str());
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    if (audio_media.is_some() && s.starts_with(&audio_prefix))
+                        || (image_media.is_some() && s.starts_with(&image_prefix))
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+
+        Ok(Some(term))
     }
 
     /// Removes a draft by row ID (along with any persisted media blobs and preview cache files).
@@ -1021,6 +1172,120 @@ mod tests {
             .expect("image blob present");
         assert_eq!(stored.filename, "legacy_frame.jpg");
         assert_eq!(stored.data, img_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_id_and_update_media_and_sentence_preserve_and_replace_fields() {
+        use super::DraftMediaKind;
+
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_draft_update_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let audio_src = dir.join("clip_new.mp3");
+        let image_src = dir.join("clip_new.webp");
+        std::fs::write(&audio_src, b"NEW_AUDIO_BYTES").expect("write audio");
+        std::fs::write(&image_src, b"NEW_IMAGE_BYTES").expect("write image");
+
+        let db = PendingNotesDb::in_memory().expect("in-memory db");
+        assert_eq!(db.latest_id_for_profile("Spanish").unwrap(), None);
+
+        let id1 = db
+            .insert_payload(&DraftNotePayload {
+                term: "escaso".to_string(),
+                reading: String::new(),
+                definition: "scarce".to_string(),
+                sentence: Some("Original sentence".to_string()),
+                audio_path: None,
+                image_path: None,
+                tags: vec!["existing".to_string()],
+                serialized_entry_json: None,
+                profile: Some("Spanish".to_string()),
+            })
+            .expect("insert first");
+        let id2 = db
+            .insert_payload(&DraftNotePayload {
+                term: "paradero".to_string(),
+                reading: String::new(),
+                definition: "whereabouts".to_string(),
+                sentence: Some("Old sentence".to_string()),
+                audio_path: None,
+                image_path: None,
+                tags: vec!["existing".to_string(), "mpv".to_string()],
+                serialized_entry_json: None,
+                profile: Some("Spanish".to_string()),
+            })
+            .expect("insert second");
+
+        assert_eq!(db.latest_id_for_profile("Spanish").unwrap(), Some(id2));
+        assert_eq!(db.latest_id_for_profile("German").unwrap(), None);
+
+        // Missing ID returns Ok(None)
+        assert_eq!(
+            db.update_media_and_sentence(99999, Some("x"), None, None, &[])
+                .unwrap(),
+            None
+        );
+
+        // Update with empty sentence & no image preserves old sentence, replaces audio, merges tags
+        let updated_term = db
+            .update_media_and_sentence(
+                id1,
+                Some("   "),
+                Some(audio_src.to_string_lossy().as_ref()),
+                None,
+                &["mpv".to_string(), "existing".to_string()],
+            )
+            .expect("update id1")
+            .expect("id1 exists");
+        assert_eq!(updated_term, "escaso");
+
+        let rows = db.list_for_profile("Spanish").unwrap();
+        let row1 = rows.iter().find(|r| r.id == id1).unwrap();
+        assert_eq!(row1.sentence.as_deref(), Some("Original sentence"));
+        assert!(row1.has_audio_blob);
+        assert!(!row1.has_image_blob);
+        assert_eq!(row1.tags, vec!["existing".to_string(), "mpv".to_string()]);
+
+        // Update id2 with new sentence, audio, image, and tags
+        let updated_term2 = db
+            .update_media_and_sentence(
+                id2,
+                Some("  Updated sentence  "),
+                Some(audio_src.to_string_lossy().as_ref()),
+                Some(image_src.to_string_lossy().as_ref()),
+                &["mpv".to_string(), "ep2_01:10".to_string()],
+            )
+            .expect("update id2")
+            .expect("id2 exists");
+        assert_eq!(updated_term2, "paradero");
+
+        let rows2 = db.list_for_profile("Spanish").unwrap();
+        let row2 = rows2.iter().find(|r| r.id == id2).unwrap();
+        assert_eq!(row2.sentence.as_deref(), Some("Updated sentence"));
+        assert_eq!(
+            row2.tags,
+            vec![
+                "existing".to_string(),
+                "mpv".to_string(),
+                "ep2_01:10".to_string()
+            ]
+        );
+        assert_eq!(
+            db.get_media(id2, DraftMediaKind::Audio).unwrap().unwrap().data,
+            b"NEW_AUDIO_BYTES"
+        );
+        assert_eq!(
+            db.get_media(id2, DraftMediaKind::Image).unwrap().unwrap().data,
+            b"NEW_IMAGE_BYTES"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

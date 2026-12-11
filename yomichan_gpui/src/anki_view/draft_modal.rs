@@ -341,45 +341,38 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
                 ),
         );
 
-    let show_reading = !draft.reading.is_empty() && draft.reading != current_term;
-    let word_card = h_flex()
-        .w_full()
-        .justify_center()
-        .child(
-            v_flex()
-                .min_w(px(240.0))
-                .max_w(px(360.0))
-                .items_center()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(border)
-                .bg(secondary)
-                .when(show_reading, |el| {
-                    el.child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(bg)
-                            .border_1()
-                            .border_color(border)
-                            .text_xs()
-                            .text_color(muted)
-                            .child(SharedString::from(draft.reading.clone())),
-                    )
-                })
-                .child(div().w_full().child(Input::new(&modal.term_input))),
-        );
-
     let image_path = modal.preview_image_path.clone();
     let audio_path = modal
         .preview_audio_path
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
     let is_playing = modal.is_playing_audio;
+
+    let show_reading = !draft.reading.is_empty() && draft.reading != current_term;
+    let term_width = if image_path.is_some() {
+        px(240.0)
+    } else {
+        px(300.0)
+    };
+    let word_card = h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .child(
+            div().w(term_width).child(
+                Input::new(&modal.term_input)
+                    .large()
+                    .text_xl()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+            ),
+        )
+        .when(show_reading, |el| {
+            el.child(
+                Tag::secondary()
+                    .small()
+                    .child(SharedString::from(draft.reading.clone())),
+            )
+        });
 
     let mut media_sentence_row = h_flex().w_full().items_start().gap_3();
 
@@ -557,31 +550,23 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         .overflow_y_scrollbar()
         .child(def_content);
 
-    let tags_box = div()
-        .w_full()
-        .px_3()
-        .py_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(border)
-        .bg(secondary)
-        .child(if draft.tags.is_empty() {
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No tags")
-                .into_any_element()
-        } else {
-            let mut row = h_flex().w_full().flex_wrap().items_center().gap_1p5();
-            for tag in &draft.tags {
-                row = row.child(
-                    Tag::secondary()
-                        .small()
-                        .child(SharedString::from(tag.clone())),
-                );
-            }
-            row.into_any_element()
-        });
+    let tags_content = if draft.tags.is_empty() {
+        div()
+            .text_xs()
+            .text_color(muted)
+            .child("No tags")
+            .into_any_element()
+    } else {
+        let mut row = h_flex().w_full().flex_wrap().items_center().gap_1p5();
+        for tag in &draft.tags {
+            row = row.child(
+                Tag::secondary()
+                    .small()
+                    .child(SharedString::from(tag.clone())),
+            );
+        }
+        row.into_any_element()
+    };
 
     let tags_section = v_flex()
         .w_full()
@@ -593,7 +578,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
                 .text_color(muted)
                 .child("Tags"),
         )
-        .child(tags_box);
+        .child(tags_content);
 
     let dialog = v_flex()
         .id("draft-modal-card")
@@ -618,11 +603,12 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
             div()
                 .text_xs()
                 .text_color(muted)
-                .child("Edits to word & sentence save automatically · Esc to close"),
+                .child("Changes save automatically"),
         );
 
     div()
         .id("draft-modal-backdrop")
+        .occlude()
         .absolute()
         .inset_0()
         .flex()
@@ -646,6 +632,9 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
                 this.close_draft_modal(cx);
             }),
         )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(dialog)
         .into_any_element()
 }

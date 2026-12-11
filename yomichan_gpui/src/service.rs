@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,11 +18,16 @@ const MAX_SCAN_CHARS: usize = 48;
 /// Compiled dictionary stylesheet map keyed by dictionary title.
 pub type StylesheetMap = FastHashMap<String, Arc<Stylesheet>>;
 
+struct CachedStylesheets {
+    compiled: Arc<StylesheetMap>,
+    raw: Arc<HashMap<String, String>>,
+}
+
 /// Thread-safe handle to a [`Yomichan`] engine instance registered as a GPUI global.
 #[derive(Clone)]
 pub struct SharedYomichan(
     pub Arc<RwLock<Yomichan>>,
-    Arc<ArcSwapOption<StylesheetMap>>,
+    Arc<ArcSwapOption<CachedStylesheets>>,
 );
 
 impl Global for SharedYomichan {}
@@ -55,20 +61,33 @@ impl SharedYomichan {
             .unwrap_or_else(|| crate::drafts::DEFAULT_PROFILE.to_string())
     }
 
-    /// Loads and compiles every dictionary's `styles.css` from the database into [`Stylesheet`]s,
-    /// returning a cached lock-free snapshot until [`Self::invalidate_stylesheets`] is called.
-    pub fn load_compiled_stylesheets(&self) -> Arc<StylesheetMap> {
+    fn load_stylesheets_cache(&self) -> Arc<CachedStylesheets> {
         if let Some(cached) = self.1.load_full() {
             return cached;
         }
         let raw_styles = self.0.read().dictionary_styles().unwrap_or_default();
         let mut compiled = StylesheetMap::with_capacity(raw_styles.len());
-        for (title, raw_css) in raw_styles {
-            compiled.insert(title, Arc::new(parse_stylesheet(&raw_css)));
+        for (title, raw_css) in &raw_styles {
+            compiled.insert(title.clone(), Arc::new(parse_stylesheet(raw_css)));
         }
-        let compiled = Arc::new(compiled);
-        self.1.store(Some(Arc::clone(&compiled)));
-        compiled
+        let cached = Arc::new(CachedStylesheets {
+            compiled: Arc::new(compiled),
+            raw: Arc::new(raw_styles),
+        });
+        self.1.store(Some(Arc::clone(&cached)));
+        cached
+    }
+
+    /// Loads and compiles every dictionary's `styles.css` from the database into [`Stylesheet`]s,
+    /// returning a cached lock-free snapshot until [`Self::invalidate_stylesheets`] is called.
+    pub fn load_compiled_stylesheets(&self) -> Arc<StylesheetMap> {
+        Arc::clone(&self.load_stylesheets_cache().compiled)
+    }
+
+    /// Loads every dictionary's raw `styles.css` from the database,
+    /// returning a cached lock-free snapshot until [`Self::invalidate_stylesheets`] is called.
+    pub fn load_raw_stylesheets(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(&self.load_stylesheets_cache().raw)
     }
 
     /// Invalidates the compiled stylesheet cache (call after importing or removing dictionaries).

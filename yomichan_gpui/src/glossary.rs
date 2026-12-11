@@ -4,6 +4,7 @@ use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window,
     assets::IconName,
+    base::SelectableText,
     component::{
         ActiveTheme, Icon, Sizable, collapsible::Collapsible, h_flex, text::TextView, v_flex,
     },
@@ -12,7 +13,7 @@ use gpui_kit::{
 use yomichan_importer::structured_content::TermGlossaryContentGroup;
 
 use crate::FastHashSet;
-use crate::css::{DomNode, Stylesheet, parse_html, render_styled_dom};
+use crate::css::{DomNode, Stylesheet, parse_html, render_styled_dom_with_order};
 use crate::html::{GlossaryNode, extract_yomitan_query_link};
 
 static EMPTY_STYLESHEET: LazyLock<Stylesheet> = LazyLock::new(Stylesheet::default);
@@ -34,10 +35,36 @@ pub fn render_glossary_entry(
     on_toggle_detail: OnToggleDetail,
     cx: &App,
 ) -> AnyElement {
+    let mut doc_order = 0u64;
+    render_glossary_entry_with_order(
+        base_id,
+        group,
+        plain_text_mode,
+        expanded_details,
+        on_link_click,
+        on_toggle_detail,
+        &mut doc_order,
+        cx,
+    )
+}
+
+/// Renders a single [`TermGlossaryContentGroup`] natively in GPUI while advancing `doc_order`
+/// for cross-element text selection.
+#[allow(clippy::too_many_arguments)]
+pub fn render_glossary_entry_with_order(
+    base_id: impl Into<String>,
+    group: &TermGlossaryContentGroup,
+    plain_text_mode: bool,
+    expanded_details: &FastHashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    doc_order: &mut u64,
+    cx: &App,
+) -> AnyElement {
     let raw_html = group.as_html();
     if !plain_text_mode && !raw_html.trim().is_empty() {
         let dom = parse_html(raw_html);
-        return render_styled_glossary_entry(
+        return render_styled_glossary_entry_with_order(
             base_id,
             group,
             &dom,
@@ -46,17 +73,12 @@ pub fn render_glossary_entry(
             expanded_details,
             on_link_click,
             on_toggle_detail,
+            doc_order,
             cx,
         );
     }
 
-    let plain = group.to_plain_text();
-    let fg = cx.theme().foreground;
-    div()
-        .text_sm()
-        .text_color(fg)
-        .child(SharedString::from(plain.to_string()))
-        .into_any_element()
+    render_plain_glossary_text(&base_id.into(), group, doc_order, cx)
 }
 
 /// Renders a pre-parsed [`DomNode`] slice with an optional compiled dictionary [`Stylesheet`].
@@ -72,25 +94,73 @@ pub fn render_styled_glossary_entry(
     on_toggle_detail: OnToggleDetail,
     cx: &App,
 ) -> AnyElement {
+    let mut doc_order = 0u64;
+    render_styled_glossary_entry_with_order(
+        base_id,
+        group,
+        parsed_dom,
+        stylesheet,
+        plain_text_mode,
+        expanded_details,
+        on_link_click,
+        on_toggle_detail,
+        &mut doc_order,
+        cx,
+    )
+}
+
+/// Renders a pre-parsed [`DomNode`] slice with an optional compiled dictionary [`Stylesheet`]
+/// while advancing `doc_order` for cross-element text selection.
+#[allow(clippy::too_many_arguments)]
+pub fn render_styled_glossary_entry_with_order(
+    base_id: impl Into<String>,
+    group: &TermGlossaryContentGroup,
+    parsed_dom: &[DomNode],
+    stylesheet: Option<&Stylesheet>,
+    plain_text_mode: bool,
+    expanded_details: &FastHashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    doc_order: &mut u64,
+    cx: &App,
+) -> AnyElement {
     let base_id = base_id.into();
     if !plain_text_mode && !parsed_dom.is_empty() {
-        return render_styled_dom(
+        return render_styled_dom_with_order(
             &base_id,
             parsed_dom,
             stylesheet.unwrap_or(&EMPTY_STYLESHEET),
             expanded_details,
             on_link_click,
             on_toggle_detail,
+            doc_order,
             cx,
         );
     }
 
+    render_plain_glossary_text(&base_id, group, doc_order, cx)
+}
+
+fn render_plain_glossary_text(
+    base_id: &str,
+    group: &TermGlossaryContentGroup,
+    doc_order: &mut u64,
+    cx: &App,
+) -> AnyElement {
     let plain = group.to_plain_text();
     let fg = cx.theme().foreground;
+    let order = *doc_order;
+    *doc_order = doc_order.saturating_add(1);
     div()
         .text_sm()
         .text_color(fg)
-        .child(SharedString::from(plain.to_string()))
+        .child(
+            SelectableText::new(
+                ElementId::Name(format!("{base_id}-plain").into()),
+                SharedString::from(plain.to_string()),
+            )
+            .document_order(order),
+        )
         .into_any_element()
 }
 

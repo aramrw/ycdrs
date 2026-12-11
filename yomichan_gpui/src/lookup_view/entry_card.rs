@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    AnyElement, App, AsyncApp, ClipboardItem, Context, ElementId, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
     assets::IconName,
     base::SelectableText,
     component::{
@@ -11,6 +12,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         hover_card::HoverCard,
+        notification::Notification,
         tag::Tag,
         v_flex,
     },
@@ -19,12 +21,15 @@ use gpui_kit::{
 use rapidhash::HashSetExt as _;
 use yomichan_importer::dictionary_database::Pronunciation;
 use yomichan_rs::TermDictionaryEntry;
+use yomichan_rs::anki::{DefinitionFormat, format_definitions, format_definitions_with_styles};
 
 use crate::css::DomNode;
 use crate::glossary::{
-    OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry, render_styled_glossary_entry,
+    OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry_with_order,
+    render_styled_glossary_entry_with_order,
 };
-use crate::service::StylesheetMap;
+use crate::service::{SharedYomichan, StylesheetMap};
+use crate::toast::push_toast;
 use crate::FastHashSet;
 
 use super::badges::{dictionary_tag, frequency_tag, inflection_tag, pitch_tag};
@@ -35,6 +40,30 @@ fn entry_matches_terms(entry: &TermDictionaryEntry, terms: &FastHashSet<String>)
         .headwords
         .iter()
         .any(|hw| terms.contains(&hw.term) || terms.contains(&hw.term.to_lowercase()))
+}
+
+fn hover_menu_row(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    label: &'static str,
+    fg: gpui_kit::Hsla,
+    hover_bg: gpui_kit::Hsla,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    h_flex()
+        .id(id.into())
+        .w_full()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(fg)
+        .hover(move |s| s.bg(hover_bg))
+        .child(Icon::new(icon).xsmall())
+        .child(label)
 }
 
 /// Isolated GPUI view rendering a single dictionary entry card inside [`LookupResultsView`].
@@ -53,6 +82,8 @@ pub(super) struct EntryCardView {
     anki_status: Option<String>,
     exists_in_anki: bool,
     is_in_drafts: bool,
+    copied_feedback: bool,
+    copied_gen: u64,
     expanded_details: FastHashSet<String>,
     parent: WeakEntity<LookupResultsView>,
 }
@@ -87,6 +118,8 @@ impl EntryCardView {
             anki_status,
             exists_in_anki,
             is_in_drafts,
+            copied_feedback: false,
+            copied_gen: 0,
             expanded_details: FastHashSet::new(),
             parent,
         }
@@ -161,6 +194,60 @@ impl EntryCardView {
         }
         cx.notify();
     }
+
+    fn copy_definitions(
+        &mut self,
+        format: DefinitionFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let content = match format {
+            DefinitionFormat::PlainText => {
+                format_definitions(&self.entry, DefinitionFormat::PlainText)
+            }
+            DefinitionFormat::Html => {
+                let raw_styles = cx
+                    .try_global::<SharedYomichan>()
+                    .map(|ycd| ycd.load_raw_stylesheets());
+                let empty = HashMap::new();
+                let styles_ref = raw_styles.as_deref().unwrap_or(&empty);
+                format_definitions_with_styles(&self.entry, DefinitionFormat::Html, styles_ref)
+            }
+        };
+
+        if content.trim().is_empty() {
+            push_toast(window, cx, Notification::warning("No definitions to copy."));
+            return;
+        }
+
+        cx.write_to_clipboard(ClipboardItem::new_string(content));
+        let toast_msg = match format {
+            DefinitionFormat::PlainText => "Copied definitions as text.",
+            DefinitionFormat::Html => "Copied definitions as HTML.",
+        };
+        push_toast(window, cx, Notification::success(toast_msg));
+
+        self.copied_feedback = true;
+        self.copied_gen = self.copied_gen.wrapping_add(1);
+        let gen = self.copied_gen;
+        cx.notify();
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.copied_gen == gen && this.copied_feedback {
+                        this.copied_feedback = false;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 impl Render for EntryCardView {
@@ -169,6 +256,7 @@ impl Render for EntryCardView {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let secondary = cx.theme().secondary;
+        let success = cx.theme().success;
 
         let entry = &self.entry;
         let entry_idx = self.entry_idx;
@@ -177,44 +265,127 @@ impl Render for EntryCardView {
         let is_in_drafts = self.is_in_drafts;
         let anki_status = self.anki_status.as_deref();
 
-        let mut headwords_row = h_flex().flex_1().min_w(px(0.0)).flex_wrap().items_baseline().gap_2();
+        let mut doc_order = (entry_idx as u64).saturating_mul(100_000);
+        let mut headwords_group = h_flex().flex_wrap().items_baseline().gap_2();
         for (hw_idx, hw) in entry.headwords.iter().take(4).enumerate() {
             let mut hw_block = h_flex().items_baseline().gap_1();
             if hw_idx > 0 {
                 hw_block = hw_block.child(div().text_sm().text_color(muted).child("・"));
             }
+            let term_order = doc_order;
+            doc_order = doc_order.saturating_add(1);
             hw_block = hw_block.child(
                 div()
                     .text_lg()
                     .font_weight(gpui_kit::FontWeight::BOLD)
                     .text_color(fg)
-                    .child(SelectableText::new(
-                        ElementId::Name(
-                            format!(
-                                "hw-term-{}-{}-{}-{}",
-                                self.card_gen, history_depth, entry_idx, hw_idx
-                            )
-                            .into(),
-                        ),
-                        SharedString::from(hw.term.clone()),
-                    )),
+                    .child(
+                        SelectableText::new(
+                            ElementId::Name(
+                                format!(
+                                    "hw-term-{}-{}-{}-{}",
+                                    self.card_gen, history_depth, entry_idx, hw_idx
+                                )
+                                .into(),
+                            ),
+                            SharedString::from(hw.term.clone()),
+                        )
+                        .document_order(term_order),
+                    ),
             );
             if !hw.reading.is_empty() && hw.reading != hw.term {
+                let reading_order = doc_order;
+                doc_order = doc_order.saturating_add(1);
                 hw_block = hw_block.child(
-                    div().text_sm().text_color(muted).child(SelectableText::new(
-                        ElementId::Name(
-                            format!(
-                                "hw-reading-{}-{}-{}-{}",
-                                self.card_gen, history_depth, entry_idx, hw_idx
-                            )
-                            .into(),
-                        ),
-                        SharedString::from(format!("【{}】", hw.reading)),
-                    )),
+                    div().text_sm().text_color(muted).child(
+                        SelectableText::new(
+                            ElementId::Name(
+                                format!(
+                                    "hw-reading-{}-{}-{}-{}",
+                                    self.card_gen, history_depth, entry_idx, hw_idx
+                                )
+                                .into(),
+                            ),
+                            SharedString::from(format!("【{}】", hw.reading)),
+                        )
+                        .document_order(reading_order),
+                    ),
                 );
             }
-            headwords_row = headwords_row.child(hw_block);
+            headwords_group = headwords_group.child(hw_block);
         }
+
+        let copy_icon = if self.copied_feedback {
+            Icon::new(IconName::Check).text_color(success)
+        } else {
+            Icon::new(IconName::Copy).text_color(muted)
+        };
+        let copy_trigger = Button::new(ElementId::Name(
+            format!("copy-defs-btn-{}-{entry_idx}", self.card_gen).into(),
+        ))
+        .ghost()
+        .xsmall()
+        .icon(copy_icon)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.copy_definitions(DefinitionFormat::PlainText, window, cx);
+        }));
+
+        let card_copy_text = cx.entity().clone();
+        let card_copy_html = cx.entity().clone();
+        let copy_control = HoverCard::new(ElementId::Name(
+            format!("copy-actions-hover-{}-{entry_idx}", self.card_gen).into(),
+        ))
+        .anchor(gpui_kit::Anchor::TopLeft)
+        .open_delay(Duration::from_millis(90))
+        .close_delay(Duration::from_millis(240))
+        .p_1()
+        .trigger(copy_trigger)
+        .content(move |_, _, cx| {
+            let item_fg = cx.theme().foreground;
+            let item_hover = cx.theme().accent;
+            let e_text = card_copy_text.clone();
+            let e_html = card_copy_html.clone();
+
+            v_flex()
+                .gap_0p5()
+                .child(
+                    hover_menu_row(
+                        ("hover-copy-text", entry_idx),
+                        IconName::FileText,
+                        "Copy as Text",
+                        item_fg,
+                        item_hover,
+                    )
+                    .on_click(move |_, window, cx| {
+                        e_text.update(cx, |this, cx| {
+                            this.copy_definitions(DefinitionFormat::PlainText, window, cx);
+                        });
+                    }),
+                )
+                .child(
+                    hover_menu_row(
+                        ("hover-copy-html", entry_idx),
+                        IconName::Code,
+                        "Copy as HTML",
+                        item_fg,
+                        item_hover,
+                    )
+                    .on_click(move |_, window, cx| {
+                        e_html.update(cx, |this, cx| {
+                            this.copy_definitions(DefinitionFormat::Html, window, cx);
+                        });
+                    }),
+                )
+        });
+
+        let headwords_row = h_flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(headwords_group)
+            .child(copy_control);
 
         let primary_term = entry
             .headwords
@@ -286,47 +457,38 @@ impl Render for EntryCardView {
                 .content(move |_, _, cx| {
                     let item_fg = cx.theme().foreground;
                     let item_hover = cx.theme().accent;
-                    let item_row = |id: (&'static str, usize), icon: IconName, label: &'static str| {
-                        h_flex()
-                            .id(id)
-                            .w_full()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .text_color(item_fg)
-                            .hover(move |s| s.bg(item_hover))
-                            .child(Icon::new(icon).xsmall())
-                            .child(label)
-                    };
 
                     v_flex()
                         .gap_0p5()
                         .child(
-                            item_row(("hover-open-anki", entry_idx), IconName::BookOpen, "View in Anki")
-                                .on_click({
-                                    let parent_browse = parent_browse.clone();
-                                    let term_browse = term_browse.clone();
-                                    move |_, _, cx| {
-                                        if !term_browse.is_empty() {
-                                            let _ = parent_browse.update(cx, |_, cx| {
-                                                cx.emit(LookupResultsEvent::OpenInAnki {
-                                                    term: term_browse.clone(),
-                                                });
+                            hover_menu_row(
+                                ("hover-open-anki", entry_idx),
+                                IconName::BookOpen,
+                                "View in Anki",
+                                item_fg,
+                                item_hover,
+                            )
+                            .on_click({
+                                let parent_browse = parent_browse.clone();
+                                let term_browse = term_browse.clone();
+                                move |_, _, cx| {
+                                    if !term_browse.is_empty() {
+                                        let _ = parent_browse.update(cx, |_, cx| {
+                                            cx.emit(LookupResultsEvent::OpenInAnki {
+                                                term: term_browse.clone(),
                                             });
-                                        }
+                                        });
                                     }
-                                }),
+                                }
+                            }),
                         )
                         .child(
-                            item_row(
+                            hover_menu_row(
                                 ("hover-add-dup", entry_idx),
                                 IconName::CopyPlus,
                                 "Add Duplicate Note",
+                                item_fg,
+                                item_hover,
                             )
                             .on_click({
                                 let parent_dup = parent_dup.clone();
@@ -343,10 +505,12 @@ impl Render for EntryCardView {
                             }),
                         )
                         .child(
-                            item_row(
+                            hover_menu_row(
                                 ("hover-save-draft", entry_idx),
                                 IconName::Bookmark,
                                 "Save to Drafts",
+                                item_fg,
+                                item_hover,
                             )
                             .on_click({
                                 let parent_draft = parent_draft.clone();
@@ -456,9 +620,12 @@ impl Render for EntryCardView {
             let parsed_groups = parsed_defs.and_then(|defs| defs.get(def_idx));
             let mut gloss_col = v_flex().w_full().gap_1().pl_2();
             for (g_idx, group) in def.entries.iter().enumerate() {
-                let base_id = format!("gloss-{history_depth}-{entry_idx}-{def_idx}-{g_idx}");
+                let base_id = format!(
+                    "gloss-{}-{history_depth}-{entry_idx}-{def_idx}-{g_idx}",
+                    self.card_gen
+                );
                 let gloss_el = match parsed_groups.and_then(|groups| groups.get(g_idx)) {
-                    Some(parsed_dom) => render_styled_glossary_entry(
+                    Some(parsed_dom) => render_styled_glossary_entry_with_order(
                         base_id,
                         group,
                         parsed_dom,
@@ -467,15 +634,17 @@ impl Render for EntryCardView {
                         &self.expanded_details,
                         on_link_click.clone(),
                         on_toggle_detail.clone(),
+                        &mut doc_order,
                         cx,
                     ),
-                    None => render_glossary_entry(
+                    None => render_glossary_entry_with_order(
                         base_id,
                         group,
                         self.plain_text_mode,
                         &self.expanded_details,
                         on_link_click.clone(),
                         on_toggle_detail.clone(),
+                        &mut doc_order,
                         cx,
                     ),
                 };

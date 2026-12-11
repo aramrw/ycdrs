@@ -143,6 +143,18 @@ pub enum IpcRequest {
     QueueAnkiDraft {
         draft: DraftNotePayload,
     },
+    UpdateLastCard {
+        #[serde(default)]
+        sentence: Option<String>,
+        #[serde(default)]
+        audio_path: Option<String>,
+        #[serde(default)]
+        image_path: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        profile: Option<String>,
+    },
 }
 
 /// Response message returned by `yomichan_ipc`.
@@ -178,6 +190,11 @@ pub enum IpcResponse {
     },
     DraftQueued {
         id: i64,
+    },
+    CardUpdated {
+        target: String,
+        id: i64,
+        term: String,
     },
     Error {
         message: String,
@@ -361,6 +378,26 @@ impl IpcClient {
             other => anyhow::bail!("unexpected queue_anki_draft response: {other:?}"),
         }
     }
+
+    pub fn update_last_card(
+        &self,
+        sentence: Option<String>,
+        audio_path: Option<String>,
+        image_path: Option<String>,
+        tags: Vec<String>,
+    ) -> anyhow::Result<(String, i64, String)> {
+        match self.send(&IpcRequest::UpdateLastCard {
+            sentence,
+            audio_path,
+            image_path,
+            tags,
+            profile: None,
+        })? {
+            IpcResponse::CardUpdated { target, id, term } => Ok((target, id, term)),
+            IpcResponse::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected update_last_card response: {other:?}"),
+        }
+    }
 }
 
 pub type RequestHandler = Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>;
@@ -523,6 +560,19 @@ mod tests {
                 assert_eq!(draft.term, "食べる");
                 IpcResponse::DraftQueued { id: 42 }
             }
+            IpcRequest::UpdateLastCard {
+                sentence,
+                tags,
+                ..
+            } => {
+                assert_eq!(sentence.as_deref(), Some("新しい文"));
+                assert_eq!(tags, vec!["mpv".to_string()]);
+                IpcResponse::CardUpdated {
+                    target: "draft".to_string(),
+                    id: 42,
+                    term: "食べる".to_string(),
+                }
+            }
             IpcRequest::OpenSearch { .. } | IpcRequest::HidePopup { .. } => IpcResponse::Ok,
             IpcRequest::SetPopupSuspended { suspended } => {
                 IpcResponse::PopupVisibility { active: !suspended }
@@ -578,6 +628,16 @@ mod tests {
             })
             .expect("queue draft");
         assert_eq!(draft_id, 42);
+
+        let (upd_target, upd_id, upd_term) = client
+            .update_last_card(
+                Some("新しい文".to_string()),
+                None,
+                None,
+                vec!["mpv".to_string()],
+            )
+            .expect("update_last_card");
+        assert_eq!((upd_target.as_str(), upd_id, upd_term.as_str()), ("draft", 42, "食べる"));
 
         client.open_search("食べる").expect("open search");
         client
