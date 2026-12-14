@@ -99,6 +99,19 @@ pub fn compute_popup_origin(
     }
 }
 
+/// Target note store for [`IpcRequest::UpdateLastCard`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateLastCardTarget {
+    /// Auto-select: last mined target, then latest saved note (if queuing is on), then Anki.
+    #[default]
+    Auto,
+    /// Strictly update the most recently saved note (draft) in `yomichan-app`.
+    SavedNote,
+    /// Strictly fetch and update the most recently updated/added note directly in Anki.
+    Anki,
+}
+
 /// Request message sent over `yomichan_ipc`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -154,6 +167,8 @@ pub enum IpcRequest {
         tags: Vec<String>,
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default)]
+        target: UpdateLastCardTarget,
     },
 }
 
@@ -386,12 +401,30 @@ impl IpcClient {
         image_path: Option<String>,
         tags: Vec<String>,
     ) -> anyhow::Result<(String, i64, String)> {
+        self.update_last_card_with_target(
+            sentence,
+            audio_path,
+            image_path,
+            tags,
+            UpdateLastCardTarget::Auto,
+        )
+    }
+
+    pub fn update_last_card_with_target(
+        &self,
+        sentence: Option<String>,
+        audio_path: Option<String>,
+        image_path: Option<String>,
+        tags: Vec<String>,
+        target: UpdateLastCardTarget,
+    ) -> anyhow::Result<(String, i64, String)> {
         match self.send(&IpcRequest::UpdateLastCard {
             sentence,
             audio_path,
             image_path,
             tags,
             profile: None,
+            target,
         })? {
             IpcResponse::CardUpdated { target, id, term } => Ok((target, id, term)),
             IpcResponse::Error { message } => anyhow::bail!(message),
@@ -516,7 +549,7 @@ mod tests {
 
     use super::{
         DraftNotePayload, IpcClient, IpcRequest, IpcResponse, IpcServer, PopupAnchor,
-        compute_popup_origin, decode_entries, encode_entries,
+        UpdateLastCardTarget, compute_popup_origin, decode_entries, encode_entries,
     };
 
     #[test]
@@ -563,14 +596,24 @@ mod tests {
             IpcRequest::UpdateLastCard {
                 sentence,
                 tags,
+                target,
                 ..
             } => {
                 assert_eq!(sentence.as_deref(), Some("新しい文"));
                 assert_eq!(tags, vec!["mpv".to_string()]);
-                IpcResponse::CardUpdated {
-                    target: "draft".to_string(),
-                    id: 42,
-                    term: "食べる".to_string(),
+                match target {
+                    UpdateLastCardTarget::Auto | UpdateLastCardTarget::SavedNote => {
+                        IpcResponse::CardUpdated {
+                            target: "draft".to_string(),
+                            id: 42,
+                            term: "食べる".to_string(),
+                        }
+                    }
+                    UpdateLastCardTarget::Anki => IpcResponse::CardUpdated {
+                        target: "anki".to_string(),
+                        id: 99,
+                        term: String::new(),
+                    },
                 }
             }
             IpcRequest::OpenSearch { .. } | IpcRequest::HidePopup { .. } => IpcResponse::Ok,
@@ -638,6 +681,34 @@ mod tests {
             )
             .expect("update_last_card");
         assert_eq!((upd_target.as_str(), upd_id, upd_term.as_str()), ("draft", 42, "食べる"));
+
+        let (saved_target, saved_id, saved_term) = client
+            .update_last_card_with_target(
+                Some("新しい文".to_string()),
+                None,
+                None,
+                vec!["mpv".to_string()],
+                UpdateLastCardTarget::SavedNote,
+            )
+            .expect("update_last_card_with_target SavedNote");
+        assert_eq!(
+            (saved_target.as_str(), saved_id, saved_term.as_str()),
+            ("draft", 42, "食べる")
+        );
+
+        let (anki_target, anki_id, anki_term) = client
+            .update_last_card_with_target(
+                Some("新しい文".to_string()),
+                None,
+                None,
+                vec!["mpv".to_string()],
+                UpdateLastCardTarget::Anki,
+            )
+            .expect("update_last_card_with_target Anki");
+        assert_eq!(
+            (anki_target.as_str(), anki_id, anki_term.as_str()),
+            ("anki", 99, "")
+        );
 
         client.open_search("食べる").expect("open search");
         client
@@ -818,5 +889,21 @@ mod tests {
             1080.0,
         );
         assert_eq!(x_right, 1920.0 - 680.0 - 12.0);
+    }
+
+    #[test]
+    fn update_last_card_target_defaults_to_auto_for_legacy_json() {
+        let legacy: IpcRequest = serde_json::from_value(json!({
+            "type": "update_last_card",
+            "sentence": "テスト",
+            "tags": ["mpv"]
+        }))
+        .expect("deserialize legacy update_last_card");
+        match legacy {
+            IpcRequest::UpdateLastCard { target, .. } => {
+                assert_eq!(target, UpdateLastCardTarget::Auto);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

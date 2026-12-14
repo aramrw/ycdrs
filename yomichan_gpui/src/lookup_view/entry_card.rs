@@ -32,8 +32,12 @@ use crate::service::{SharedYomichan, StylesheetMap};
 use crate::toast::push_toast;
 use crate::FastHashSet;
 
-use super::badges::{dictionary_tag, frequency_tag, inflection_tag, pitch_tag};
+use super::badges::{
+    dictionary_tag, frequency_tag, inflection_tag, inflection_toggle_tag, pitch_tag,
+};
 use super::{LookupResultsEvent, LookupResultsView, MineMode};
+
+const MAX_VISIBLE_INFLECTIONS: usize = 2;
 
 fn entry_matches_terms(entry: &TermDictionaryEntry, terms: &FastHashSet<String>) -> bool {
     entry
@@ -85,6 +89,7 @@ pub(super) struct EntryCardView {
     copied_feedback: bool,
     copied_gen: u64,
     expanded_details: FastHashSet<String>,
+    inflections_expanded: bool,
     parent: WeakEntity<LookupResultsView>,
 }
 
@@ -121,6 +126,7 @@ impl EntryCardView {
             copied_feedback: false,
             copied_gen: 0,
             expanded_details: FastHashSet::new(),
+            inflections_expanded: false,
             parent,
         }
     }
@@ -539,16 +545,45 @@ impl Render for EntryCardView {
             .child(action_control);
 
         let mut meta_row = h_flex().flex_wrap().items_center().gap_1();
-        for cand in &entry.inflection_rule_chain_candidates {
-            if !cand.inflection_rules.is_empty() {
-                let chain = cand
-                    .inflection_rules
+        let mut seen_chains = FastHashSet::new();
+        let inflection_chains: Vec<String> = entry
+            .inflection_rule_chain_candidates
+            .iter()
+            .filter(|cand| !cand.inflection_rules.is_empty())
+            .map(|cand| {
+                cand.inflection_rules
                     .iter()
                     .map(|r| r.name.as_str())
                     .collect::<Vec<_>>()
-                    .join(" → ");
-                meta_row = meta_row.child(inflection_tag(&chain));
-            }
+                    .join(" → ")
+            })
+            .filter(|chain| seen_chains.insert(chain.clone()))
+            .collect();
+
+        let visible_count = if self.inflections_expanded {
+            inflection_chains.len()
+        } else {
+            inflection_chains.len().min(MAX_VISIBLE_INFLECTIONS)
+        };
+        for chain in inflection_chains.iter().take(visible_count) {
+            meta_row = meta_row.child(inflection_tag(chain));
+        }
+        if inflection_chains.len() > MAX_VISIBLE_INFLECTIONS {
+            let toggle_label = if self.inflections_expanded {
+                "Show less".to_string()
+            } else {
+                format!("+{} more", inflection_chains.len() - MAX_VISIBLE_INFLECTIONS)
+            };
+            meta_row = meta_row.child(
+                div()
+                    .id(("inflection-toggle", entry_idx))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.inflections_expanded = !this.inflections_expanded;
+                        cx.notify();
+                    }))
+                    .child(inflection_toggle_tag(&toggle_label)),
+            );
         }
 
         let mut seen_pitches = FastHashSet::new();

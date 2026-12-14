@@ -8,7 +8,7 @@ use yomichan_gpui::{
     SharedYomichan, drafts::payload_from_entry, lookup_at_byte_offset, lookup_text,
     snap_byte_offset_to_word_start,
 };
-use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor, encode_entries};
+use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor, UpdateLastCardTarget, encode_entries};
 use yomichan_rs::anki::NoteUpdateOptions;
 
 pub(crate) enum HostUiEvent {
@@ -215,12 +215,14 @@ pub(crate) fn handle_ipc_request(
             image_path,
             tags,
             profile,
+            target,
         } => handle_update_last_card(
             sentence,
             audio_path,
             image_path,
             tags,
             profile,
+            target,
             ycd,
             drafts,
             ui_settings,
@@ -237,6 +239,7 @@ fn handle_update_last_card(
     image_path: Option<String>,
     tags: Vec<String>,
     profile: Option<String>,
+    target: UpdateLastCardTarget,
     ycd: &SharedYomichan,
     drafts: &PendingNotesDb,
     ui_settings: &SharedUiSettings,
@@ -274,7 +277,7 @@ fn handle_update_last_card(
         }
     };
 
-    let update_anki_note = |note_id: isize| -> IpcResponse {
+    let update_anki_note = |note_id: isize, remember_last_mined: bool| -> IpcResponse {
         let opts = NoteUpdateOptions {
             sentence: sentence.clone(),
             sentence_audio: audio_path
@@ -297,7 +300,9 @@ fn handle_update_last_card(
             .update_note_media_and_sentence(note_id, &opts)
         {
             Ok(()) => {
-                last_mined.set_anki_note(note_id as i64);
+                if remember_last_mined {
+                    last_mined.set_anki_note(note_id as i64);
+                }
                 IpcResponse::CardUpdated {
                     target: "anki".to_string(),
                     id: note_id as i64,
@@ -310,42 +315,75 @@ fn handle_update_last_card(
         }
     };
 
-    match last_mined.get() {
-        Some(LastMinedTarget::Draft { id, profile: p }) if p == target_profile => {
-            if let Some(resp) = try_update_draft(id) {
-                return resp;
-            }
-        }
-        Some(LastMinedTarget::AnkiNote { note_id }) => {
-            return update_anki_note(note_id as isize);
-        }
-        _ => {}
-    }
-
-    if ui_settings.queue_notes_by_default() {
-        match drafts.latest_id_for_profile(&target_profile) {
-            Ok(Some(id)) => {
-                if let Some(resp) = try_update_draft(id) {
-                    return resp;
+    match target {
+        UpdateLastCardTarget::SavedNote => {
+            if let Some(LastMinedTarget::Draft { id, profile: p }) = last_mined.get() {
+                if p == target_profile {
+                    if let Some(resp) = try_update_draft(id) {
+                        return resp;
+                    }
                 }
             }
-            Ok(None) => {}
-            Err(err) => {
-                return IpcResponse::Error {
+            match drafts.latest_id_for_profile(&target_profile) {
+                Ok(Some(id)) => try_update_draft(id).unwrap_or_else(|| IpcResponse::Error {
+                    message: "No saved note found to update.".to_string(),
+                }),
+                Ok(None) => IpcResponse::Error {
+                    message: "No saved note found to update.".to_string(),
+                },
+                Err(err) => IpcResponse::Error {
                     message: err.to_string(),
-                };
+                },
             }
         }
-    }
+        UpdateLastCardTarget::Anki => match ycd.0.read().anki().find_latest_updated_note_id() {
+            Ok(Some(note_id)) => update_anki_note(note_id, false),
+            Ok(None) => IpcResponse::Error {
+                message: "No recent Anki note found to update.".to_string(),
+            },
+            Err(err) => IpcResponse::Error {
+                message: err.to_string(),
+            },
+        },
+        UpdateLastCardTarget::Auto => {
+            match last_mined.get() {
+                Some(LastMinedTarget::Draft { id, profile: p }) if p == target_profile => {
+                    if let Some(resp) = try_update_draft(id) {
+                        return resp;
+                    }
+                }
+                Some(LastMinedTarget::AnkiNote { note_id }) => {
+                    return update_anki_note(note_id as isize, true);
+                }
+                _ => {}
+            }
 
-    match ycd.0.read().anki().find_latest_note_id() {
-        Ok(Some(note_id)) => update_anki_note(note_id),
-        Ok(None) => IpcResponse::Error {
-            message: "No recent draft or Anki card found to update.".to_string(),
-        },
-        Err(err) => IpcResponse::Error {
-            message: err.to_string(),
-        },
+            if ui_settings.queue_notes_by_default() {
+                match drafts.latest_id_for_profile(&target_profile) {
+                    Ok(Some(id)) => {
+                        if let Some(resp) = try_update_draft(id) {
+                            return resp;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: err.to_string(),
+                        };
+                    }
+                }
+            }
+
+            match ycd.0.read().anki().find_latest_updated_note_id() {
+                Ok(Some(note_id)) => update_anki_note(note_id, true),
+                Ok(None) => IpcResponse::Error {
+                    message: "No recent draft or Anki card found to update.".to_string(),
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
     }
 }
 

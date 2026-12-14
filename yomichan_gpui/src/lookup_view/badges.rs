@@ -24,9 +24,17 @@ pub fn dictionary_tag(name: &str) -> Tag {
 
 /// Deinflection rule chain badge.
 pub fn inflection_tag(chain: &str) -> Tag {
-    Tag::color(ColorName::Sky)
+    Tag::color(ColorName::Rose)
         .small()
         .child(SharedString::from(chain.to_string()))
+}
+
+/// Clickable outline toggle badge for expanding/collapsing overflow inflection chains.
+pub fn inflection_toggle_tag(label: &str) -> Tag {
+    Tag::color(ColorName::Rose)
+        .outline()
+        .small()
+        .child(SharedString::from(label.to_string()))
 }
 
 /// Pitch accent downstep badge.

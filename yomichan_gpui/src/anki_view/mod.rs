@@ -801,12 +801,12 @@ impl AnkiView {
 }
 
 impl Render for AnkiView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let header = render_header(self, cx);
 
         let body = match self.tab {
-            AnkiSubTab::Drafts => render_drafts_tab(self, cx),
+            AnkiSubTab::Drafts => render_drafts_tab(self, window, cx),
             AnkiSubTab::Setup => render_setup_tab(self, cx),
         };
 
