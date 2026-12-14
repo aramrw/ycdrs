@@ -147,6 +147,23 @@ impl SharedUiSettings {
         }
     }
 
+    /// Returns a cloned snapshot of the current [`UiSettings`].
+    pub fn snapshot(&self) -> UiSettings {
+        (**self.inner.load()).clone()
+    }
+
+    /// Atomically replaces and persists all [`UiSettings`], rolling back in memory if saving fails.
+    pub fn replace_all(&self, mut next: UiSettings) -> anyhow::Result<()> {
+        migrate_legacy_groups(&mut next);
+        let prev = self.inner.load_full();
+        self.inner.store(Arc::new(next));
+        if let Err(err) = self.save() {
+            self.inner.store(prev);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub fn queue_notes_by_default(&self) -> bool {
         self.inner.load().queue_notes_by_default
     }

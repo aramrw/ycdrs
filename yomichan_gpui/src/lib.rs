@@ -19,6 +19,7 @@ pub mod lookup_view;
 pub mod popup_view;
 pub mod search_view;
 pub mod service;
+pub mod settings_backup;
 pub mod settings_view;
 pub mod shell;
 pub mod toast;
@@ -45,6 +46,10 @@ pub use search_view::{SearchView, SearchViewEvent};
 pub use service::{
     LookupOutcome, SharedYomichan, lookup_at_byte_offset, lookup_text, slice_from_byte_offset,
     snap_byte_offset_to_word_start,
+};
+pub use settings_backup::{
+    DEFAULT_EXPORT_FILENAME, SETTINGS_BACKUP_SCHEMA_VERSION, SettingsBackup,
+    capture_settings_backup, export_settings_to_path, import_settings_from_path,
 };
 pub use settings_view::{SettingsView, SettingsViewEvent};
 pub use shell::AppShell;

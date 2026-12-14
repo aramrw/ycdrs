@@ -212,6 +212,61 @@ pub fn render_toggle_card(
         .into_any_element()
 }
 
+/// Renders the Backup & Restore card with JSON Export and Import buttons.
+pub fn render_backup_section(cx: &mut Context<SettingsView>) -> AnyElement {
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let border = cx.theme().border;
+    let secondary = cx.theme().secondary;
+
+    v_flex()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(border)
+        .bg(secondary)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .child("Backup & Restore"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("Export or import all profiles, dictionary settings, groups, and Anki configuration as a single JSON file (dictionaries are excluded)."),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("settings-export")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(IconName::Download))
+                        .label("Export Settings…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.export_settings(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("settings-import")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(IconName::Upload))
+                        .label("Import Settings…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_settings(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Renders the Appearance & Storage diagnostics card.
 pub fn render_storage_section(
     view: &SettingsView,
