@@ -75,6 +75,14 @@ Newline-delimited JSON over `127.0.0.1:19633` (`YOMICHAN_IPC_ADDR`):
 | `show_popup` | `text`, `byte_offset?`, `sentence?`, `anchor?` | `hover_match` |
 | `hide_popup` | `force?` | `ok` |
 | `queue_anki_draft` | `draft` (`DraftNotePayload`) | `draft_queued` (`id`) |
+| `register_ui_actions` | `extension_id`, `actions` (`UiActionDescriptor[]`) | `ok` |
+| `unregister_ui_actions` | `extension_id` | `ok` |
+| `list_ui_actions` | `slot?` (`"search.header"`, `"popup.header"`, `"sentence.toolbar"`) | `ui_actions` (`actions`) |
+| `invoke_ui_action` | `context` (`UiActionContext`) | `ok` |
+
+### Dynamic UI Action Slots
+
+Extensions can run a loopback `yomichan_ipc::ExtensionActionServer` and register `UiActionDescriptor` buttons into named host slots (`search.header`, `popup.header`, `sentence.toolbar`). Clicking a slot button invokes the extension's endpoint with `UiActionContext` (`text`, `target`, `source_lang`, `profile`, `definition_hint`, `anchor`, `auto_pin`).
 
 Rust extensions can use `yomichan_ipc::IpcClient` directly:
 

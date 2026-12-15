@@ -6,6 +6,7 @@
 pub type FastHashMap<K, V> = rapidhash::RapidHashMap<K, V>;
 pub type FastHashSet<T> = rapidhash::RapidHashSet<T>;
 
+pub mod anki_cache;
 pub mod anki_view;
 pub mod css;
 pub mod dictionaries_view;
@@ -23,13 +24,19 @@ pub mod settings_backup;
 pub mod settings_view;
 pub mod shell;
 pub mod toast;
+pub mod ui_actions;
 pub mod ui_config;
 
+pub use anki_cache::{
+    AnkiCacheScope, SessionMineKind, SessionTermActivity, SharedAnkiTermCache,
+    SharedSessionMinedTerms, active_anki_cache_scope, default_anki_cache_path,
+};
 pub use anki_view::{AnkiView, AnkiViewEvent};
 pub use dictionaries_view::{DictionariesView, DictionariesViewEvent};
 pub use drafts::{
-    DraftMediaKind, DraftNote, LastMinedTarget, PendingNotesDb, SharedLastMinedTarget, StoredMedia,
-    default_data_dir, default_db_path, default_drafts_path, default_extensions_dir,
+    DraftMediaKind, DraftNote, DraftRevision, DraftRevisionReason, LastMinedTarget, PendingNotesDb,
+    SharedLastMinedTarget, StoredMedia, default_data_dir, default_db_path, default_drafts_path,
+    default_extensions_dir, format_relative_time,
 };
 pub use extension::{
     ExtensionAction, ExtensionMode, ExternalExtensionManifest, HostContext, YomichanPageExtension,
@@ -40,7 +47,7 @@ pub use hover_text::{HoverText, char_range_at};
 pub use lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
 pub use popup_view::{
     DictionaryPopupView, MineEntryInterceptor, PopupCallbacks, PopupController,
-    popup_bounds_for_anchor,
+    popup_bounds_for_anchor, popup_bounds_for_anchor_below,
 };
 pub use search_view::{SearchView, SearchViewEvent};
 pub use service::{
@@ -53,4 +60,5 @@ pub use settings_backup::{
 };
 pub use settings_view::{SettingsView, SettingsViewEvent};
 pub use shell::AppShell;
+pub use ui_actions::{SharedUiActionRegistry, format_definition_hint, resolve_icon_name};
 pub use ui_config::{DictGroup, SharedUiSettings, UiSettings, default_ui_settings_path};

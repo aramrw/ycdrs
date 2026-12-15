@@ -8,21 +8,22 @@ use gpui_kit::{
     assets::IconName,
     base::SelectableText,
     component::{
-        ActiveTheme, Icon, Sizable,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme, Colorize as _, Icon, Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         hover_card::HoverCard,
         notification::Notification,
         tag::Tag,
         v_flex,
     },
-    div, px,
+    div, hsla, px,
 };
 use rapidhash::HashSetExt as _;
 use yomichan_importer::dictionary_database::Pronunciation;
 use yomichan_rs::TermDictionaryEntry;
 use yomichan_rs::anki::{DefinitionFormat, format_definitions, format_definitions_with_styles};
 
+use crate::anki_cache::{SessionTermActivity, SharedSessionMinedTerms};
 use crate::css::DomNode;
 use crate::glossary::{
     OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry_with_order,
@@ -30,7 +31,7 @@ use crate::glossary::{
 };
 use crate::service::{SharedYomichan, StylesheetMap};
 use crate::toast::push_toast;
-use crate::FastHashSet;
+use crate::{FastHashMap, FastHashSet};
 
 use super::badges::{
     dictionary_tag, frequency_tag, inflection_tag, inflection_toggle_tag, pitch_tag,
@@ -38,6 +39,31 @@ use super::badges::{
 use super::{LookupResultsEvent, LookupResultsView, MineMode};
 
 const MAX_VISIBLE_INFLECTIONS: usize = 2;
+
+/// Curated 8-step hue cycle (degrees) starting at Yomitan pink (`330°`) and skipping
+/// the green band (`80°..=175°`) so session-mined states never collide with pre-existing Anki green.
+const SESSION_MINED_HUES_DEG: [f32; 8] = [330.0, 304.0, 278.0, 252.0, 222.0, 194.0, 350.0, 38.0];
+
+/// Theme-aware Yomitan-pink accent color that progressively shifts hue as `count` increases.
+pub(crate) fn session_mined_accent_color(count: u32, is_dark: bool) -> gpui_kit::Hsla {
+    let idx = (count.saturating_sub(1) as usize) % SESSION_MINED_HUES_DEG.len();
+    let h = SESSION_MINED_HUES_DEG[idx] / 360.0;
+    if is_dark {
+        hsla(h, 0.85, 0.72, 1.0)
+    } else {
+        hsla(h, 0.78, 0.46, 1.0)
+    }
+}
+
+fn session_mined_button_variant(count: u32, cx: &App) -> ButtonCustomVariant {
+    let base = session_mined_accent_color(count, cx.theme().mode.is_dark());
+    let transparent = cx.theme().transparent;
+    ButtonCustomVariant::new(cx)
+        .color(base)
+        .foreground(base)
+        .hover(base.mix_oklab(transparent, 0.3))
+        .active(base.mix_oklab(transparent, 0.4))
+}
 
 fn entry_matches_terms(entry: &TermDictionaryEntry, terms: &FastHashSet<String>) -> bool {
     entry
@@ -86,6 +112,9 @@ pub(super) struct EntryCardView {
     anki_status: Option<String>,
     exists_in_anki: bool,
     is_in_drafts: bool,
+    session_activity: Option<SessionTermActivity>,
+    mine_flash_label: Option<String>,
+    mine_flash_gen: u64,
     copied_feedback: bool,
     copied_gen: u64,
     expanded_details: FastHashSet<String>,
@@ -107,10 +136,12 @@ impl EntryCardView {
         anki_status: Option<String>,
         existing_anki_terms: &FastHashSet<String>,
         drafted_terms: &FastHashSet<String>,
+        session_mined: &FastHashMap<String, SessionTermActivity>,
         parent: WeakEntity<LookupResultsView>,
     ) -> Self {
         let exists_in_anki = entry_matches_terms(&entry, existing_anki_terms);
         let is_in_drafts = entry_matches_terms(&entry, drafted_terms);
+        let session_activity = SharedSessionMinedTerms::lookup_entry_activity(&entry, session_mined);
         Self {
             card_gen,
             entry_idx,
@@ -123,6 +154,9 @@ impl EntryCardView {
             anki_status,
             exists_in_anki,
             is_in_drafts,
+            session_activity,
+            mine_flash_label: None,
+            mine_flash_gen: 0,
             copied_feedback: false,
             copied_gen: 0,
             expanded_details: FastHashSet::new(),
@@ -192,6 +226,41 @@ impl EntryCardView {
         if changed {
             cx.notify();
         }
+    }
+
+    pub(super) fn sync_session_mined(
+        &mut self,
+        terms: &FastHashMap<String, SessionTermActivity>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = SharedSessionMinedTerms::lookup_entry_activity(&self.entry, terms);
+        if self.session_activity != next {
+            self.session_activity = next;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn flash_mine_feedback(&mut self, label: String, cx: &mut Context<Self>) {
+        self.mine_flash_label = Some(label);
+        self.mine_flash_gen = self.mine_flash_gen.wrapping_add(1);
+        let gen = self.mine_flash_gen;
+        cx.notify();
+
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.mine_flash_gen == gen && this.mine_flash_label.is_some() {
+                        this.mine_flash_label = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn toggle_detail(&mut self, key: String, cx: &mut Context<Self>) {
@@ -408,14 +477,17 @@ impl Render for EntryCardView {
         } else {
             IconName::Plus
         };
+        let session_count = self.session_activity.map(|a| a.total_count()).unwrap_or(0);
+        let is_error =
+            anki_status.is_some_and(|s| s.starts_with("Err") || s.starts_with("Draft err"));
+        let is_pending = matches!(anki_status, Some("Saving…" | "Adding…"));
         let is_done = matches!(anki_status, Some("Added" | "Saved" | "Drafted"));
-        let show_hover_actions = exists_in_anki || is_in_drafts || is_done;
+        let show_hover_actions = exists_in_anki || is_in_drafts || session_count > 0 || is_done;
 
         let parent = self.parent.clone();
         let action_control: AnyElement = if !show_hover_actions {
             let label = anki_status.unwrap_or(default_label).to_string();
-            Button::new(("mine-entry", entry_idx))
-                .success()
+            let mut btn = Button::new(("mine-entry", entry_idx))
                 .xsmall()
                 .icon(Icon::new(default_icon))
                 .label(label)
@@ -423,19 +495,41 @@ impl Render for EntryCardView {
                     let _ = parent.update(cx, |this, cx| {
                         this.emit_mine_entry(entry_idx, MineMode::Default, Some("Saving…"), cx);
                     });
-                })
-                .into_any_element()
+                });
+            btn = if is_error {
+                btn.danger()
+            } else {
+                btn.primary()
+            };
+            btn.into_any_element()
         } else {
-            let trigger_label = anki_status
-                .unwrap_or(if exists_in_anki { "In Anki" } else { "Saved" })
-                .to_string();
+            let (trigger_label, trigger_icon) = if is_error {
+                (anki_status.unwrap_or("Error").to_string(), IconName::Close)
+            } else if is_pending {
+                (
+                    anki_status.unwrap_or("Saving…").to_string(),
+                    IconName::Check,
+                )
+            } else if let Some(flash) = self.mine_flash_label.as_deref() {
+                (flash.to_string(), IconName::Check)
+            } else if session_count > 0 {
+                if exists_in_anki {
+                    (format!("In Anki ×{session_count}"), IconName::Check)
+                } else {
+                    (format!("Saved ×{session_count}"), IconName::Bookmark)
+                }
+            } else if exists_in_anki {
+                ("In Anki".to_string(), IconName::Check)
+            } else {
+                ("Saved".to_string(), IconName::Bookmark)
+            };
+
             let term_for_trigger = primary_term.clone();
             let parent_for_trigger = parent.clone();
 
-            let trigger = Button::new(("mine-entry-in-anki", entry_idx))
-                .success()
+            let mut trigger = Button::new(("mine-entry-in-anki", entry_idx))
                 .xsmall()
-                .icon(Icon::new(IconName::Check))
+                .icon(Icon::new(trigger_icon))
                 .label(trigger_label)
                 .on_click(move |_, _, cx| {
                     let _ = parent_for_trigger.update(cx, |this, cx| {
@@ -448,6 +542,17 @@ impl Render for EntryCardView {
                         }
                     });
                 });
+            trigger = if is_error {
+                trigger.danger()
+            } else if session_count > 0 {
+                trigger.custom(session_mined_button_variant(session_count, cx))
+            } else if exists_in_anki {
+                trigger.success()
+            } else if is_in_drafts {
+                trigger.info()
+            } else {
+                trigger.primary()
+            };
 
             let parent_browse = parent.clone();
             let term_browse = primary_term.clone();
@@ -706,5 +811,31 @@ impl Render for EntryCardView {
             .child(top_bar)
             .child(meta_row)
             .child(defs_col)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SESSION_MINED_HUES_DEG, session_mined_accent_color};
+
+    #[test]
+    fn session_mined_colors_start_pink_are_distinct_and_avoid_green_band() {
+        let first = session_mined_accent_color(1, true);
+        assert!((first.h - 330.0 / 360.0).abs() < 1e-4);
+
+        let mut seen_hues = Vec::new();
+        for count in 1..=SESSION_MINED_HUES_DEG.len() as u32 {
+            let c = session_mined_accent_color(count, true);
+            let deg = c.h * 360.0;
+            assert!(
+                !(80.0..=175.0).contains(&deg),
+                "hue {deg} for count={count} falls in green band"
+            );
+            assert!(
+                !seen_hues.iter().any(|&h: &f32| (h - c.h).abs() < 1e-4),
+                "duplicate hue at count={count}"
+            );
+            seen_hues.push(c.h);
+        }
     }
 }

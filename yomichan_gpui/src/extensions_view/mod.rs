@@ -236,19 +236,7 @@ impl ExtensionsView {
 }
 
 fn icon_for_name(name: Option<&str>) -> Option<IconName> {
-    let raw = name?.trim().to_ascii_lowercase();
-    match raw.as_str() {
-        "settings" | "gear" | "config" => Some(IconName::Settings),
-        "sliders" | "sliders_horizontal" => Some(IconName::SlidersHorizontal),
-        "play" | "open" | "launch" => Some(IconName::Play),
-        "folder" | "folder_open" => Some(IconName::FolderOpen),
-        "external" | "external_link" => Some(IconName::ExternalLink),
-        "layers" => Some(IconName::Layers),
-        "search" => Some(IconName::Search),
-        "book" | "book_open" => Some(IconName::BookOpen),
-        "plus" => Some(IconName::Plus),
-        _ => None,
-    }
+    crate::ui_actions::resolve_icon_name(name)
 }
 
 fn render_extension_card(

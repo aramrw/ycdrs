@@ -1181,6 +1181,17 @@ fn render_inline_box_element(
     chip.child(content).into_any_element()
 }
 
+#[derive(Clone, Copy)]
+enum TextWidthMode {
+    /// Shrink-wrap to intrinsic content width (used inside inline chips/badges).
+    Intrinsic,
+    /// Take 100% of parent width and allow shrinking below unwrapped content width.
+    Full,
+    /// Shrink-wrap short runs inside a `flex_wrap` row, but clamp to 100% of row width
+    /// with `min-width: 0` so long runs wrap instead of overflowing.
+    WrapWithinParent,
+}
+
 fn layout_inline_items_intrinsic(
     items: Vec<InlineItem>,
     style: &ComputedStyle,
@@ -1192,7 +1203,9 @@ fn layout_inline_items_intrinsic(
     }
     if groups.len() == 1 {
         return match groups.into_iter().next().unwrap() {
-            CoalescedItem::Text(spans) => build_text_element(spans, style, false, ctx),
+            CoalescedItem::Text(spans) => {
+                build_text_element(spans, style, TextWidthMode::Intrinsic, ctx)
+            }
             CoalescedItem::Element(el) => el,
         };
     }
@@ -1201,7 +1214,12 @@ fn layout_inline_items_intrinsic(
     for g in groups {
         match g {
             CoalescedItem::Text(spans) => {
-                row = row.child(build_text_element(spans, style, false, ctx));
+                row = row.child(build_text_element(
+                    spans,
+                    style,
+                    TextWidthMode::Intrinsic,
+                    ctx,
+                ));
             }
             CoalescedItem::Element(el) => row = row.child(el),
         }
@@ -1223,7 +1241,7 @@ fn layout_inline_items(
 
     if groups.len() == 1 {
         return match groups.pop().unwrap() {
-            CoalescedItem::Text(spans) => build_text_element(spans, style, true, ctx),
+            CoalescedItem::Text(spans) => build_text_element(spans, style, TextWidthMode::Full, ctx),
             CoalescedItem::Element(el) => {
                 let mut row = h_flex().w_full().items_center();
                 if is_right {
@@ -1253,20 +1271,31 @@ fn layout_inline_items(
                 row = row.child(el);
             }
         }
-        let text_el = build_text_element(spans, style, true, ctx);
+        let text_el = build_text_element(spans, style, TextWidthMode::Full, ctx);
         row = row.child(div().flex_1().min_w(px(0.0)).child(text_el));
         return row.into_any_element();
     }
 
     // General wrapping inline flow (e.g., `to soak ▸`, or multiple synonym/tag chips).
-    let mut row = div().flex().flex_row().flex_wrap().items_center().w_full();
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .w_full()
+        .min_w(px(0.0));
     if is_right {
         row = row.justify_end();
     }
     for g in groups {
         match g {
             CoalescedItem::Text(spans) => {
-                row = row.child(build_text_element(spans, style, false, ctx));
+                row = row.child(build_text_element(
+                    spans,
+                    style,
+                    TextWidthMode::WrapWithinParent,
+                    ctx,
+                ));
             }
             CoalescedItem::Element(el) => {
                 row = row.child(el);
@@ -1324,7 +1353,7 @@ fn coalesce_inline_items(items: Vec<InlineItem>) -> Vec<CoalescedItem> {
 fn build_text_element(
     spans: Vec<TextSpanData>,
     style: &ComputedStyle,
-    w_full: bool,
+    width_mode: TextWidthMode,
     ctx: &mut RenderCtx<'_>,
 ) -> AnyElement {
     let mut full_text = String::new();
@@ -1406,8 +1435,14 @@ fn build_text_element(
     };
 
     let mut wrapper = div();
-    if w_full {
-        wrapper = wrapper.w_full();
+    match width_mode {
+        TextWidthMode::Intrinsic => {}
+        TextWidthMode::Full => {
+            wrapper = wrapper.w_full().min_w(px(0.0));
+        }
+        TextWidthMode::WrapWithinParent => {
+            wrapper = wrapper.min_w(px(0.0)).max_w_full();
+        }
     }
     let ws = wrapper.style();
     ws.text.color = Some(style.color);

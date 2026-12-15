@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::mpsc as async_mpsc;
 use yomichan_gpui::{
-    LastMinedTarget, LookupOutcome, PendingNotesDb, SharedLastMinedTarget, SharedUiSettings,
-    SharedYomichan, drafts::payload_from_entry, lookup_at_byte_offset, lookup_text,
-    snap_byte_offset_to_word_start,
+    LastMinedTarget, LookupOutcome, PendingNotesDb, SessionMineKind, SharedLastMinedTarget,
+    SharedSessionMinedTerms, SharedUiActionRegistry, SharedUiSettings, SharedYomichan,
+    drafts::payload_from_entry, lookup_at_byte_offset, lookup_text, snap_byte_offset_to_word_start,
 };
 use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor, UpdateLastCardTarget, encode_entries};
 use yomichan_rs::anki::NoteUpdateOptions;
@@ -35,14 +35,18 @@ pub(crate) enum HostUiEvent {
     SuspendPopup,
     RestorePopup,
     RefreshDrafts,
+    UiActionsChanged,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_ipc_request(
     req: IpcRequest,
     ycd: &SharedYomichan,
     drafts: &PendingNotesDb,
     ui_settings: &SharedUiSettings,
     last_mined: &SharedLastMinedTarget,
+    session_mined: &SharedSessionMinedTerms,
+    ui_actions: &SharedUiActionRegistry,
     ui_tx: &async_mpsc::UnboundedSender<HostUiEvent>,
     popup_active: &Arc<AtomicBool>,
 ) -> IpcResponse {
@@ -158,6 +162,7 @@ pub(crate) fn handle_ipc_request(
         }
         IpcRequest::HidePopup { force } => {
             let _ = ui_tx.send(HostUiEvent::HidePopup { force });
+            ui_actions.broadcast_hide_popup(force);
             IpcResponse::Ok
         }
         IpcRequest::SetPopupSuspended { suspended } => {
@@ -201,6 +206,7 @@ pub(crate) fn handle_ipc_request(
             match drafts.insert_payload(&draft) {
                 Ok(id) => {
                     last_mined.set_draft(id, &target_profile);
+                    session_mined.record(&target_profile, &draft.term, SessionMineKind::DraftSave);
                     let _ = ui_tx.send(HostUiEvent::RefreshDrafts);
                     IpcResponse::DraftQueued { id }
                 }
@@ -229,6 +235,39 @@ pub(crate) fn handle_ipc_request(
             last_mined,
             ui_tx,
         ),
+        IpcRequest::RegisterUiActions {
+            extension_id,
+            actions,
+        } => {
+            ui_actions.register(extension_id, actions);
+            let _ = ui_tx.send(HostUiEvent::UiActionsChanged);
+            IpcResponse::Ok
+        }
+        IpcRequest::UnregisterUiActions { extension_id } => {
+            ui_actions.unregister(&extension_id);
+            let _ = ui_tx.send(HostUiEvent::UiActionsChanged);
+            IpcResponse::Ok
+        }
+        IpcRequest::ListUiActions { slot } => IpcResponse::UiActions {
+            actions: ui_actions.list(slot.as_deref()),
+        },
+        IpcRequest::InvokeUiAction { mut context } => {
+            if context.profile.is_none() {
+                context.profile = Some(ycd.active_profile_name());
+            }
+            if context.source_lang.is_none() {
+                context.source_lang = ycd.0.read().language().ok();
+            }
+            let prev_version = ui_actions.version();
+            let res = ui_actions.invoke(context);
+            if ui_actions.version() != prev_version {
+                let _ = ui_tx.send(HostUiEvent::UiActionsChanged);
+            }
+            match res {
+                Ok(()) => IpcResponse::Ok,
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
     }
 }
 

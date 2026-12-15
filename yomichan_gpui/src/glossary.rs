@@ -152,6 +152,8 @@ fn render_plain_glossary_text(
     let order = *doc_order;
     *doc_order = doc_order.saturating_add(1);
     div()
+        .w_full()
+        .min_w(px(0.0))
         .text_sm()
         .text_color(fg)
         .child(

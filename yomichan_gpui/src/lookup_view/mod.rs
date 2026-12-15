@@ -19,11 +19,13 @@ use gpui_kit::{
 use rapidhash::{HashMapExt as _, HashSetExt as _};
 use yomichan_rs::TermDictionaryEntry;
 
+use crate::anki_cache::{SessionTermActivity, SharedAnkiTermCache, SharedSessionMinedTerms};
 use crate::service::{LookupOutcome, SharedYomichan, StylesheetMap, parse_outcome_doms};
 use crate::{FastHashMap, FastHashSet};
 
 use badges::count_tag;
 use entry_card::EntryCardView;
+pub(crate) use entry_card::session_mined_accent_color;
 
 /// Action mode requested when mining/saving a dictionary entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +62,9 @@ pub struct LookupResultsView {
     history: Vec<HistoryEntry>,
     sentence_context: Option<String>,
     anki_status: FastHashMap<usize, String>,
-    existing_anki_terms: FastHashSet<String>,
+    existing_anki_terms: Arc<FastHashSet<String>>,
     drafted_terms: Arc<FastHashSet<String>>,
+    session_mined: Arc<FastHashMap<String, SessionTermActivity>>,
     stylesheets: Arc<StylesheetMap>,
     queue_notes_by_default: bool,
     plain_text_mode: bool,
@@ -82,19 +85,22 @@ impl LookupResultsView {
     pub fn new_with_stylesheets(
         stylesheets: Arc<StylesheetMap>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
-        Self {
+        let mut view = Self {
             history: Vec::new(),
             sentence_context: None,
             anki_status: FastHashMap::new(),
-            existing_anki_terms: FastHashSet::new(),
+            existing_anki_terms: Arc::new(FastHashSet::new()),
             drafted_terms: Arc::new(FastHashSet::new()),
+            session_mined: Arc::new(FastHashMap::new()),
             stylesheets,
             queue_notes_by_default: true,
             plain_text_mode: false,
             next_card_gen: 1,
-        }
+        };
+        view.sync_cached_globals(cx);
+        view
     }
 
     /// Updates the compiled per-dictionary CSS stylesheets used when rendering definitions.
@@ -122,6 +128,21 @@ impl LookupResultsView {
                 self.stylesheets = latest;
             }
         }
+    }
+
+    fn sync_cached_globals(&mut self, cx: &Context<Self>) -> bool {
+        let Some(ycd) = cx.try_global::<SharedYomichan>() else {
+            return false;
+        };
+        let mut has_anki_cache = false;
+        if let Some(cache) = cx.try_global::<SharedAnkiTermCache>() {
+            self.existing_anki_terms = cache.terms_for_active_profile(ycd);
+            has_anki_cache = true;
+        }
+        if let Some(session) = cx.try_global::<SharedSessionMinedTerms>() {
+            self.session_mined = session.snapshot_for_profile(&ycd.active_profile_name());
+        }
+        has_anki_cache
     }
 
     fn build_history_entry(
@@ -152,6 +173,7 @@ impl LookupResultsView {
                     None,
                     &self.existing_anki_terms,
                     &self.drafted_terms,
+                    &self.session_mined,
                     parent.clone(),
                 )
             });
@@ -171,6 +193,7 @@ impl LookupResultsView {
             let queue = self.queue_notes_by_default;
             let existing = &self.existing_anki_terms;
             let drafted = &self.drafted_terms;
+            let session_mined = &self.session_mined;
             card.update(cx, |c, cx| {
                 c.set_stylesheets(s, cx);
                 c.set_plain_text_mode(plain, cx);
@@ -178,6 +201,7 @@ impl LookupResultsView {
                 c.set_anki_status(status, cx);
                 c.sync_existing_anki_terms(existing, cx);
                 c.sync_drafted_terms(drafted, cx);
+                c.sync_session_mined(session_mined, cx);
             });
         }
     }
@@ -193,14 +217,46 @@ impl LookupResultsView {
         }
     }
 
-    pub fn set_existing_anki_terms(&mut self, terms: FastHashSet<String>, cx: &mut Context<Self>) {
-        if self.existing_anki_terms != terms {
+    pub fn set_existing_anki_terms(
+        &mut self,
+        terms: Arc<FastHashSet<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if Arc::ptr_eq(&self.existing_anki_terms, &terms) {
+            return;
+        }
+        if *self.existing_anki_terms != *terms {
             self.existing_anki_terms = terms;
             if let Some(current) = self.history.last() {
                 for card in &current.cards {
-                    card.update(cx, |c, cx| c.sync_existing_anki_terms(&self.existing_anki_terms, cx));
+                    card.update(cx, |c, cx| {
+                        c.sync_existing_anki_terms(&self.existing_anki_terms, cx)
+                    });
                 }
             }
+        } else {
+            self.existing_anki_terms = terms;
+        }
+    }
+
+    /// Updates the set of terms mined, duplicated, or drafted during the current session.
+    pub fn set_session_mined(
+        &mut self,
+        terms: Arc<FastHashMap<String, SessionTermActivity>>,
+        cx: &mut Context<Self>,
+    ) {
+        if Arc::ptr_eq(&self.session_mined, &terms) {
+            return;
+        }
+        if *self.session_mined != *terms {
+            self.session_mined = terms;
+            if let Some(current) = self.history.last() {
+                for card in &current.cards {
+                    card.update(cx, |c, cx| c.sync_session_mined(&self.session_mined, cx));
+                }
+            }
+        } else {
+            self.session_mined = terms;
         }
     }
 
@@ -254,7 +310,9 @@ impl LookupResultsView {
         self.history.clear();
         self.sentence_context = sentence;
         self.anki_status.clear();
-        self.existing_anki_terms.clear();
+        if !self.sync_cached_globals(cx) {
+            self.existing_anki_terms = Arc::new(FastHashSet::new());
+        }
         let entry = self.build_history_entry(outcome, 1, cx);
         self.history.push(entry);
         cx.notify();
@@ -265,7 +323,9 @@ impl LookupResultsView {
         self.history.clear();
         self.sentence_context = None;
         self.anki_status.clear();
-        self.existing_anki_terms.clear();
+        if !self.sync_cached_globals(cx) {
+            self.existing_anki_terms = Arc::new(FastHashSet::new());
+        }
         cx.notify();
     }
 
@@ -273,7 +333,9 @@ impl LookupResultsView {
     pub fn push_recursive_result(&mut self, outcome: LookupOutcome, cx: &mut Context<Self>) {
         self.ensure_stylesheets_synced(cx);
         self.anki_status.clear();
-        self.existing_anki_terms.clear();
+        if !self.sync_cached_globals(cx) {
+            self.existing_anki_terms = Arc::new(FastHashSet::new());
+        }
         let depth = self.history.len() + 1;
         let entry = self.build_history_entry(outcome, depth, cx);
         self.history.push(entry);
@@ -285,7 +347,9 @@ impl LookupResultsView {
         if self.history.len() > 1 {
             self.history.pop();
             self.anki_status.clear();
-            self.existing_anki_terms.clear();
+            if !self.sync_cached_globals(cx) {
+                self.existing_anki_terms = Arc::new(FastHashSet::new());
+            }
             self.sync_current_cards_state(cx);
             cx.notify();
         }
@@ -325,14 +389,30 @@ impl LookupResultsView {
         }
     }
 
+    /// Clears any transient `anki_status` override for `entry_idx`.
+    pub fn clear_anki_status(&mut self, entry_idx: usize, cx: &mut Context<Self>) {
+        self.anki_status.remove(&entry_idx);
+        if let Some(card) = self.history.last().and_then(|h| h.cards.get(entry_idx)) {
+            card.update(cx, |c, cx| c.set_anki_status(None, cx));
+        }
+    }
+
+    /// Shows a short-lived confirmation label (e.g. `"Duplicated ×2"`) on the card button.
+    pub fn flash_mine_feedback(&mut self, entry_idx: usize, label: String, cx: &mut Context<Self>) {
+        if let Some(card) = self.history.last().and_then(|h| h.cards.get(entry_idx)) {
+            card.update(cx, |c, cx| c.flash_mine_feedback(label, cx));
+        }
+    }
+
     /// Marks `term` as present in Anki immediately after adding a card.
     pub fn mark_term_in_anki(&mut self, term: String, cx: &mut Context<Self>) {
         let trimmed = term.trim();
         if trimmed.is_empty() {
             return;
         }
-        let mut changed = self.existing_anki_terms.insert(trimmed.to_string());
-        changed |= self.existing_anki_terms.insert(trimmed.to_lowercase());
+        let terms_mut = Arc::make_mut(&mut self.existing_anki_terms);
+        let mut changed = terms_mut.insert(trimmed.to_string());
+        changed |= terms_mut.insert(trimmed.to_lowercase());
         if changed {
             if let Some(current) = self.history.last() {
                 for card in &current.cards {

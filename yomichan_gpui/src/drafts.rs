@@ -56,8 +56,36 @@ pub fn default_extensions_dir() -> PathBuf {
     default_data_dir().join("extensions")
 }
 
+/// Maximum number of point-in-time revisions retained per pending draft note.
+pub const MAX_REVISIONS_PER_NOTE: usize = 25;
+
+/// Maximum number of soft-deleted notes retained per profile in Recently Deleted.
+pub const MAX_DELETED_NOTES_PER_PROFILE: usize = 50;
+
 /// Default profile name used when no explicit profile is specified.
 pub const DEFAULT_PROFILE: &str = "Default";
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Formats a Unix epoch timestamp (seconds) as a concise human-readable relative string.
+pub fn format_relative_time(unix_secs: i64) -> String {
+    let now = unix_now_secs();
+    let delta = (now - unix_secs).max(0);
+    if delta < 60 {
+        "Just now".to_string()
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else {
+        format!("{}d ago", delta / 86_400)
+    }
+}
 
 fn normalize_profile(profile: Option<&str>) -> &str {
     match profile.map(str::trim) {
@@ -132,6 +160,74 @@ impl SharedLastMinedTarget {
     }
 }
 
+/// Reason a point-in-time draft revision snapshot was recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftRevisionReason {
+    ExtensionUpdate,
+    ManualEdit,
+    MediaUpdate,
+    Restore,
+}
+
+impl DraftRevisionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExtensionUpdate => "extension_update",
+            Self::ManualEdit => "manual_edit",
+            Self::MediaUpdate => "media_update",
+            Self::Restore => "restore",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "extension_update" => Self::ExtensionUpdate,
+            "manual_edit" => Self::ManualEdit,
+            "media_update" => Self::MediaUpdate,
+            "restore" => Self::Restore,
+            _ => Self::ManualEdit,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ExtensionUpdate => "Before extension update",
+            Self::ManualEdit => "Before manual edit",
+            Self::MediaUpdate => "Before media update",
+            Self::Restore => "Before restore",
+        }
+    }
+}
+
+/// Point-in-time snapshot of a draft note captured prior to an edit or overwrite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftRevision {
+    pub id: i64,
+    pub note_id: i64,
+    pub created_at: i64,
+    pub reason: DraftRevisionReason,
+    pub term: String,
+    pub reading: String,
+    pub definition: String,
+    pub sentence: Option<String>,
+    pub audio_path: Option<String>,
+    pub image_path: Option<String>,
+    pub audio_blob_id: Option<i64>,
+    pub image_blob_id: Option<i64>,
+    pub tags: Vec<String>,
+    pub serialized_entry_json: Option<String>,
+}
+
+impl DraftRevision {
+    pub fn has_audio(&self) -> bool {
+        self.audio_blob_id.is_some() || self.audio_path.is_some()
+    }
+
+    pub fn has_image(&self) -> bool {
+        self.image_blob_id.is_some() || self.image_path.is_some()
+    }
+}
+
 /// Persisted draft Anki note queued when AnkiConnect is offline or mined from an extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftNote {
@@ -144,9 +240,13 @@ pub struct DraftNote {
     pub image_path: Option<String>,
     pub has_audio_blob: bool,
     pub has_image_blob: bool,
+    pub audio_blob_id: Option<i64>,
+    pub image_blob_id: Option<i64>,
     pub tags: Vec<String>,
     pub serialized_entry_json: Option<String>,
     pub profile: String,
+    pub deleted_at: Option<i64>,
+    pub revision_count: usize,
 }
 
 impl DraftNote {
@@ -159,9 +259,20 @@ impl DraftNote {
     }
 }
 
+const DRAFT_SELECT_COLS: &str = "p.id, p.term, p.reading, p.definition, p.sentence, p.audio_path, p.image_path,
+     p.tags_json, p.serialized_entry_json, p.profile,
+     (SELECT m.blob_id FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'audio'),
+     (SELECT m.blob_id FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'image'),
+     p.deleted_at,
+     (SELECT COUNT(*) FROM pending_note_revisions r WHERE r.note_id = p.id)";
+
 fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftNote> {
     let tags_raw: String = row.get(7)?;
     let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    let audio_blob_id: Option<i64> = row.get(10)?;
+    let image_blob_id: Option<i64> = row.get(11)?;
+    let deleted_at: Option<i64> = row.get(12)?;
+    let revision_count: i64 = row.get(13)?;
     Ok(DraftNote {
         id: row.get(0)?,
         term: row.get(1)?,
@@ -170,11 +281,37 @@ fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftNote> {
         sentence: row.get(4)?,
         audio_path: row.get(5)?,
         image_path: row.get(6)?,
+        has_audio_blob: audio_blob_id.is_some(),
+        has_image_blob: image_blob_id.is_some(),
+        audio_blob_id,
+        image_blob_id,
         tags,
         serialized_entry_json: row.get(8)?,
         profile: row.get(9)?,
-        has_audio_blob: row.get(10)?,
-        has_image_blob: row.get(11)?,
+        deleted_at,
+        revision_count: revision_count.max(0) as usize,
+    })
+}
+
+fn row_to_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRevision> {
+    let reason_raw: String = row.get(3)?;
+    let tags_raw: String = row.get(12)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    Ok(DraftRevision {
+        id: row.get(0)?,
+        note_id: row.get(1)?,
+        created_at: row.get(2)?,
+        reason: DraftRevisionReason::from_db(&reason_raw),
+        term: row.get(4)?,
+        reading: row.get(5)?,
+        definition: row.get(6)?,
+        sentence: row.get(7)?,
+        audio_path: row.get(8)?,
+        image_path: row.get(9)?,
+        audio_blob_id: row.get(10)?,
+        image_blob_id: row.get(11)?,
+        tags,
+        serialized_entry_json: row.get(13)?,
     })
 }
 
@@ -221,6 +358,193 @@ fn draft_preview_dir() -> PathBuf {
     std::env::temp_dir().join("yomichan_draft_preview")
 }
 
+fn insert_blob(
+    conn: &Connection,
+    kind: DraftMediaKind,
+    filename: &str,
+    data: &[u8],
+) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO pending_note_blobs (kind, filename, data) VALUES (?1, ?2, ?3)",
+        params![kind.as_str(), filename, data],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn set_note_media_blob(
+    conn: &Connection,
+    note_id: i64,
+    kind: DraftMediaKind,
+    blob_id: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO pending_note_media (note_id, kind, blob_id)
+         VALUES (?1, ?2, ?3)",
+        params![note_id, kind.as_str(), blob_id],
+    )?;
+    Ok(())
+}
+
+fn clear_note_media(
+    conn: &Connection,
+    note_id: i64,
+    kind: DraftMediaKind,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM pending_note_media WHERE note_id = ?1 AND kind = ?2",
+        params![note_id, kind.as_str()],
+    )?;
+    Ok(())
+}
+
+fn gc_orphan_blobs(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM pending_note_blobs
+         WHERE id NOT IN (
+             SELECT blob_id FROM pending_note_media
+             UNION SELECT audio_blob_id FROM pending_note_revisions WHERE audio_blob_id IS NOT NULL
+             UNION SELECT image_blob_id FROM pending_note_revisions WHERE image_blob_id IS NOT NULL
+         )",
+    )?;
+    let orphan_ids: Vec<i64> = stmt
+        .query_map([], |row| row.get(0))?
+        .filter_map(Result::ok)
+        .collect();
+    if !orphan_ids.is_empty() {
+        conn.execute(
+            "DELETE FROM pending_note_blobs
+             WHERE id NOT IN (
+                 SELECT blob_id FROM pending_note_media
+                 UNION SELECT audio_blob_id FROM pending_note_revisions WHERE audio_blob_id IS NOT NULL
+                 UNION SELECT image_blob_id FROM pending_note_revisions WHERE image_blob_id IS NOT NULL
+             )",
+            [],
+        )?;
+    }
+    Ok(orphan_ids)
+}
+
+fn remove_blob_preview_files(blob_ids: &[i64]) {
+    if blob_ids.is_empty() {
+        return;
+    }
+    let preview_dir = draft_preview_dir();
+    let Ok(entries) = fs::read_dir(&preview_dir) else {
+        return;
+    };
+    let prefixes: Vec<String> = blob_ids.iter().map(|id| format!("blob_{id}_")).collect();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if prefixes.iter().any(|p| s.starts_with(p)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn snapshot_note_tx(
+    conn: &Connection,
+    note_id: i64,
+    reason: DraftRevisionReason,
+) -> rusqlite::Result<Option<i64>> {
+    #[allow(clippy::type_complexity)]
+    let existing: Option<(
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<i64>,
+        Option<i64>,
+    )> = conn
+        .query_row(
+            "SELECT p.term, p.reading, p.definition, p.sentence, p.audio_path, p.image_path, p.tags_json,
+                    (SELECT m.blob_id FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'audio'),
+                    (SELECT m.blob_id FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'image')
+             FROM pending_notes p
+             WHERE p.id = ?1 AND p.deleted_at IS NULL",
+            params![note_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        term,
+        reading,
+        definition,
+        sentence,
+        audio_path,
+        image_path,
+        tags_json,
+        audio_blob_id,
+        image_blob_id,
+    )) = existing
+    else {
+        return Ok(None);
+    };
+
+    conn.execute(
+        "INSERT INTO pending_note_revisions
+            (note_id, created_at, reason, term, reading, definition, sentence, audio_path, image_path,
+             audio_blob_id, image_blob_id, tags_json, serialized_entry_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
+        params![
+            note_id,
+            unix_now_secs(),
+            reason.as_str(),
+            term,
+            reading,
+            definition,
+            sentence,
+            audio_path,
+            image_path,
+            audio_blob_id,
+            image_blob_id,
+            tags_json,
+        ],
+    )?;
+    let rev_id = conn.last_insert_rowid();
+
+    conn.execute(
+        "DELETE FROM pending_note_revisions
+         WHERE note_id = ?1
+           AND id NOT IN (
+               SELECT id FROM pending_note_revisions
+               WHERE note_id = ?1
+               ORDER BY id DESC
+               LIMIT ?2
+           )",
+        params![note_id, MAX_REVISIONS_PER_NOTE as i64],
+    )?;
+
+    Ok(Some(rev_id))
+}
+
+fn query_draft_by_id(conn: &Connection, id: i64, active_only: bool) -> rusqlite::Result<Option<DraftNote>> {
+    let sql = if active_only {
+        format!(
+            "SELECT {DRAFT_SELECT_COLS} FROM pending_notes p WHERE p.id = ?1 AND p.deleted_at IS NULL"
+        )
+    } else {
+        format!("SELECT {DRAFT_SELECT_COLS} FROM pending_notes p WHERE p.id = ?1")
+    };
+    conn.query_row(&sql, params![id], row_to_draft).optional()
+}
+
 fn backfill_existing_media_files(conn: &Connection) -> anyhow::Result<()> {
     let mut stmt = conn.prepare(
         "SELECT id, audio_path, image_path,
@@ -245,20 +569,14 @@ fn backfill_existing_media_files(conn: &Connection) -> anyhow::Result<()> {
     for (note_id, audio_path, image_path, has_audio, has_image) in candidates {
         if !has_audio {
             if let Some(media) = read_media_from_path(audio_path.as_deref(), "audio.mp3") {
-                conn.execute(
-                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![note_id, DraftMediaKind::Audio.as_str(), media.filename, media.data],
-                )?;
+                let blob_id = insert_blob(conn, DraftMediaKind::Audio, &media.filename, &media.data)?;
+                set_note_media_blob(conn, note_id, DraftMediaKind::Audio, blob_id)?;
             }
         }
         if !has_image {
             if let Some(media) = read_media_from_path(image_path.as_deref(), "image.bin") {
-                conn.execute(
-                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![note_id, DraftMediaKind::Image.as_str(), media.filename, media.data],
-                )?;
+                let blob_id = insert_blob(conn, DraftMediaKind::Image, &media.filename, &media.data)?;
+                set_note_media_blob(conn, note_id, DraftMediaKind::Image, blob_id)?;
             }
         }
     }
@@ -293,8 +611,9 @@ impl PendingNotesDb {
         Self::init_conn(conn)
     }
 
-    fn init_conn(conn: Connection) -> anyhow::Result<Self> {
+    fn init_conn(mut conn: Connection) -> anyhow::Result<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.execute(
             "CREATE TABLE IF NOT EXISTS pending_notes (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -306,22 +625,25 @@ impl PendingNotesDb {
                 image_path TEXT,
                 tags_json TEXT NOT NULL,
                 serialized_entry_json TEXT,
-                profile TEXT NOT NULL DEFAULT 'Default'
+                profile TEXT NOT NULL DEFAULT 'Default',
+                deleted_at INTEGER
             )",
             [],
         )?;
 
-        let has_profile_col = {
+        let (has_profile_col, has_deleted_at_col) = {
             let mut stmt = conn.prepare("PRAGMA table_info(pending_notes)")?;
             let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut found = false;
+            let mut has_profile = false;
+            let mut has_deleted_at = false;
             for col in cols {
-                if col? == "profile" {
-                    found = true;
-                    break;
+                match col?.as_str() {
+                    "profile" => has_profile = true,
+                    "deleted_at" => has_deleted_at = true,
+                    _ => {}
                 }
             }
-            found
+            (has_profile, has_deleted_at)
         };
         if !has_profile_col {
             conn.execute(
@@ -329,21 +651,114 @@ impl PendingNotesDb {
                 [],
             )?;
         }
+        if !has_deleted_at_col {
+            conn.execute("ALTER TABLE pending_notes ADD COLUMN deleted_at INTEGER", [])?;
+        }
 
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pending_notes_profile ON pending_notes (profile)",
             [],
         )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_notes_profile_deleted ON pending_notes (profile, deleted_at)",
+            [],
+        )?;
 
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS pending_note_media (
-                note_id INTEGER NOT NULL,
+            "CREATE TABLE IF NOT EXISTS pending_note_blobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 kind TEXT NOT NULL,
                 filename TEXT NOT NULL,
-                data BLOB NOT NULL,
-                PRIMARY KEY (note_id, kind),
+                data BLOB NOT NULL
+            )",
+            [],
+        )?;
+
+        let media_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(pending_note_media)")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            cols
+        };
+
+        if media_cols.is_empty() {
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS pending_note_media (
+                    note_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    blob_id INTEGER NOT NULL,
+                    PRIMARY KEY (note_id, kind),
+                    FOREIGN KEY (note_id) REFERENCES pending_notes(id) ON DELETE CASCADE,
+                    FOREIGN KEY (blob_id) REFERENCES pending_note_blobs(id)
+                )",
+                [],
+            )?;
+        } else if !media_cols.iter().any(|c| c == "blob_id") {
+            let tx = conn.transaction()?;
+            let legacy_rows: Vec<(i64, String, String, Vec<u8>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT note_id, kind, filename, data FROM pending_note_media",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .filter_map(Result::ok)
+                    .collect();
+                rows
+            };
+            tx.execute("DROP TABLE pending_note_media", [])?;
+            tx.execute(
+                "CREATE TABLE pending_note_media (
+                    note_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    blob_id INTEGER NOT NULL,
+                    PRIMARY KEY (note_id, kind),
+                    FOREIGN KEY (note_id) REFERENCES pending_notes(id) ON DELETE CASCADE,
+                    FOREIGN KEY (blob_id) REFERENCES pending_note_blobs(id)
+                )",
+                [],
+            )?;
+            for (note_id, kind, filename, data) in legacy_rows {
+                tx.execute(
+                    "INSERT INTO pending_note_blobs (kind, filename, data) VALUES (?1, ?2, ?3)",
+                    params![kind, filename, data],
+                )?;
+                let blob_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, blob_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![note_id, kind, blob_id],
+                )?;
+            }
+            tx.commit()?;
+        }
+
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS pending_note_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                term TEXT NOT NULL,
+                reading TEXT NOT NULL,
+                definition TEXT NOT NULL,
+                sentence TEXT,
+                audio_path TEXT,
+                image_path TEXT,
+                audio_blob_id INTEGER REFERENCES pending_note_blobs(id),
+                image_blob_id INTEGER REFERENCES pending_note_blobs(id),
+                tags_json TEXT NOT NULL,
+                serialized_entry_json TEXT,
                 FOREIGN KEY (note_id) REFERENCES pending_notes(id) ON DELETE CASCADE
             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_note_revisions_note
+             ON pending_note_revisions (note_id, id DESC)",
             [],
         )?;
 
@@ -364,11 +779,12 @@ impl PendingNotesDb {
         let audio_media = read_media_from_path(payload.audio_path.as_deref(), "audio.mp3");
         let image_media = read_media_from_path(payload.image_path.as_deref(), "image.bin");
 
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO pending_notes
-                (term, reading, definition, sentence, audio_path, image_path, tags_json, serialized_entry_json, profile)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (term, reading, definition, sentence, audio_path, image_path, tags_json, serialized_entry_json, profile, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
             params![
                 payload.term,
                 payload.reading,
@@ -381,26 +797,21 @@ impl PendingNotesDb {
                 profile,
             ],
         )?;
-        let id = conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
         if let Some(media) = audio_media {
-            conn.execute(
-                "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![id, DraftMediaKind::Audio.as_str(), media.filename, media.data],
-            )?;
+            let blob_id = insert_blob(&tx, DraftMediaKind::Audio, &media.filename, &media.data)?;
+            set_note_media_blob(&tx, id, DraftMediaKind::Audio, blob_id)?;
         }
         if let Some(media) = image_media {
-            conn.execute(
-                "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![id, DraftMediaKind::Image.as_str(), media.filename, media.data],
-            )?;
+            let blob_id = insert_blob(&tx, DraftMediaKind::Image, &media.filename, &media.data)?;
+            set_note_media_blob(&tx, id, DraftMediaKind::Image, blob_id)?;
         }
+        tx.commit()?;
         self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
         Ok(id)
     }
 
-    /// Persists or replaces a binary media blob for an existing draft note.
+    /// Persists or replaces a binary media blob for an existing active draft note.
     pub fn put_media(
         &self,
         note_id: i64,
@@ -408,13 +819,38 @@ impl PendingNotesDb {
         filename: &str,
         data: &[u8],
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![note_id, kind.as_str(), filename, data],
-        )?;
+        let orphan_blobs = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            if snapshot_note_tx(&tx, note_id, DraftRevisionReason::MediaUpdate)?.is_none() {
+                return Ok(());
+            }
+            let blob_id = insert_blob(&tx, kind, filename, data)?;
+            set_note_media_blob(&tx, note_id, kind, blob_id)?;
+            let orphan_blobs = gc_orphan_blobs(&tx)?;
+            tx.commit()?;
+            orphan_blobs
+        };
+        remove_blob_preview_files(&orphan_blobs);
         Ok(())
+    }
+
+    /// Fetches a persisted binary media blob by `blob_id`, if present.
+    pub fn get_blob(&self, blob_id: i64) -> anyhow::Result<Option<StoredMedia>> {
+        let conn = self.conn.lock();
+        let res = conn
+            .query_row(
+                "SELECT filename, data FROM pending_note_blobs WHERE id = ?1",
+                params![blob_id],
+                |row| {
+                    Ok(StoredMedia {
+                        filename: row.get(0)?,
+                        data: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(res)
     }
 
     /// Fetches a persisted binary media blob for `note_id` and `kind`, if present.
@@ -426,7 +862,10 @@ impl PendingNotesDb {
         let conn = self.conn.lock();
         let res = conn
             .query_row(
-                "SELECT filename, data FROM pending_note_media WHERE note_id = ?1 AND kind = ?2",
+                "SELECT b.filename, b.data
+                 FROM pending_note_media m
+                 JOIN pending_note_blobs b ON b.id = m.blob_id
+                 WHERE m.note_id = ?1 AND m.kind = ?2",
                 params![note_id, kind.as_str()],
                 |row| {
                     Ok(StoredMedia {
@@ -439,6 +878,33 @@ impl PendingNotesDb {
         Ok(res)
     }
 
+    /// Materializes a persisted SQLite media blob by `blob_id` into an immutable preview cache file.
+    pub fn materialize_blob_file(
+        &self,
+        blob_id: i64,
+        kind: DraftMediaKind,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(media) = self.get_blob(blob_id)? else {
+            return Ok(None);
+        };
+        let preview_dir = draft_preview_dir();
+        fs::create_dir_all(&preview_dir)?;
+        let default_name = match kind {
+            DraftMediaKind::Audio => "audio.mp3",
+            DraftMediaKind::Image => "image.bin",
+        };
+        let safe_name = sanitize_preview_filename(&media.filename, default_name);
+        let out_path = preview_dir.join(format!("blob_{blob_id}_{safe_name}"));
+        let needs_write = match fs::metadata(&out_path) {
+            Ok(meta) => meta.len() != media.data.len() as u64,
+            Err(_) => true,
+        };
+        if needs_write {
+            fs::write(&out_path, &media.data)?;
+        }
+        Ok(Some(out_path))
+    }
+
     /// Ensures a local file exists for UI preview/playback, materializing the persisted SQLite
     /// blob into a cache file if present (or falling back to `fallback_path` when still on disk).
     pub fn materialize_media_file(
@@ -447,23 +913,19 @@ impl PendingNotesDb {
         kind: DraftMediaKind,
         fallback_path: Option<&str>,
     ) -> anyhow::Result<Option<PathBuf>> {
-        if let Some(media) = self.get_media(note_id, kind)? {
-            let preview_dir = draft_preview_dir();
-            fs::create_dir_all(&preview_dir)?;
-            let default_name = match kind {
-                DraftMediaKind::Audio => "audio.mp3",
-                DraftMediaKind::Image => "image.bin",
-            };
-            let safe_name = sanitize_preview_filename(&media.filename, default_name);
-            let out_path = preview_dir.join(format!("draft_{note_id}_{}_{safe_name}", kind.as_str()));
-            let needs_write = match fs::metadata(&out_path) {
-                Ok(meta) => meta.len() != media.data.len() as u64,
-                Err(_) => true,
-            };
-            if needs_write {
-                fs::write(&out_path, &media.data)?;
+        let blob_id: Option<i64> = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT blob_id FROM pending_note_media WHERE note_id = ?1 AND kind = ?2",
+                params![note_id, kind.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        if let Some(blob_id) = blob_id {
+            if let Some(path) = self.materialize_blob_file(blob_id, kind)? {
+                return Ok(Some(path));
             }
-            return Ok(Some(out_path));
         }
 
         Ok(fallback_path
@@ -486,17 +948,16 @@ impl PendingNotesDb {
         self.insert_payload(&payload)
     }
 
-    /// Returns all queued drafts across all profiles ordered newest-first.
+    /// Returns all active queued drafts across all profiles ordered newest-first.
     pub fn list_all(&self) -> anyhow::Result<Vec<DraftNote>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT p.id, p.term, p.reading, p.definition, p.sentence, p.audio_path, p.image_path,
-                    p.tags_json, p.serialized_entry_json, p.profile,
-                    EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'audio'),
-                    EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'image')
+        let sql = format!(
+            "SELECT {DRAFT_SELECT_COLS}
              FROM pending_notes p
-             ORDER BY p.id DESC",
-        )?;
+             WHERE p.deleted_at IS NULL
+             ORDER BY p.id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_draft)?;
 
         let mut notes = Vec::new();
@@ -506,19 +967,17 @@ impl PendingNotesDb {
         Ok(notes)
     }
 
-    /// Returns queued drafts for `profile` ordered newest-first.
+    /// Returns active queued drafts for `profile` ordered newest-first.
     pub fn list_for_profile(&self, profile: &str) -> anyhow::Result<Vec<DraftNote>> {
         let profile = normalize_profile(Some(profile));
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT p.id, p.term, p.reading, p.definition, p.sentence, p.audio_path, p.image_path,
-                    p.tags_json, p.serialized_entry_json, p.profile,
-                    EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'audio'),
-                    EXISTS(SELECT 1 FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'image')
+        let sql = format!(
+            "SELECT {DRAFT_SELECT_COLS}
              FROM pending_notes p
-             WHERE p.profile = ?1
-             ORDER BY p.id DESC",
-        )?;
+             WHERE p.profile = ?1 AND p.deleted_at IS NULL
+             ORDER BY p.id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![profile], row_to_draft)?;
 
         let mut notes = Vec::new();
@@ -528,30 +987,89 @@ impl PendingNotesDb {
         Ok(notes)
     }
 
-    /// Updates a draft's `term` and `sentence` in place and refreshes the drafted terms cache.
+    /// Returns soft-deleted drafts for `profile` ordered most-recently-deleted-first.
+    pub fn list_deleted_for_profile(&self, profile: &str) -> anyhow::Result<Vec<DraftNote>> {
+        let profile = normalize_profile(Some(profile));
+        let conn = self.conn.lock();
+        let sql = format!(
+            "SELECT {DRAFT_SELECT_COLS}
+             FROM pending_notes p
+             WHERE p.profile = ?1 AND p.deleted_at IS NOT NULL
+             ORDER BY p.deleted_at DESC, p.id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![profile], row_to_draft)?;
+
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row?);
+        }
+        Ok(notes)
+    }
+
+    /// Updates a draft's `term` and `sentence` in place, optionally recording a prior snapshot.
+    ///
+    /// Returns `Ok(true)` if the row existed and changed, or `Ok(false)` if missing/unchanged.
+    pub fn update_term_and_sentence_with_history(
+        &self,
+        id: i64,
+        term: &str,
+        sentence: Option<&str>,
+        record_history: bool,
+    ) -> anyhow::Result<bool> {
+        let clean_sentence = sentence.map(str::trim).filter(|s| !s.is_empty());
+        let orphan_blobs = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            let existing: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT term, sentence FROM pending_notes WHERE id = ?1 AND deleted_at IS NULL",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((prev_term, prev_sentence)) = existing else {
+                return Ok(false);
+            };
+            if prev_term == term && prev_sentence.as_deref() == clean_sentence {
+                return Ok(false);
+            }
+
+            if record_history {
+                snapshot_note_tx(&tx, id, DraftRevisionReason::ManualEdit)?;
+            }
+
+            tx.execute(
+                "UPDATE pending_notes SET term = ?1, sentence = ?2 WHERE id = ?3",
+                params![term, clean_sentence, id],
+            )?;
+            let orphan_blobs = gc_orphan_blobs(&tx)?;
+            tx.commit()?;
+            self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+            orphan_blobs
+        };
+        remove_blob_preview_files(&orphan_blobs);
+        Ok(true)
+    }
+
+    /// Updates a draft's `term` and `sentence` in place, recording a revision snapshot first.
     pub fn update_term_and_sentence(
         &self,
         id: i64,
         term: &str,
         sentence: Option<&str>,
     ) -> anyhow::Result<()> {
-        let clean_sentence = sentence.map(str::trim).filter(|s| !s.is_empty());
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE pending_notes SET term = ?1, sentence = ?2 WHERE id = ?3",
-            params![term, clean_sentence, id],
-        )?;
-        self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+        let _ = self.update_term_and_sentence_with_history(id, term, sentence, true)?;
         Ok(())
     }
 
-    /// Returns the newest draft row ID for `profile`, if any.
+    /// Returns the newest active draft row ID for `profile`, if any.
     pub fn latest_id_for_profile(&self, profile: &str) -> anyhow::Result<Option<i64>> {
         let profile = normalize_profile(Some(profile));
         let conn = self.conn.lock();
         let id = conn
             .query_row(
-                "SELECT id FROM pending_notes WHERE profile = ?1 ORDER BY id DESC LIMIT 1",
+                "SELECT id FROM pending_notes WHERE profile = ?1 AND deleted_at IS NULL ORDER BY id DESC LIMIT 1",
                 params![profile],
                 |row| row.get::<_, i64>(0),
             )
@@ -559,10 +1077,11 @@ impl PendingNotesDb {
         Ok(id)
     }
 
-    /// Updates an existing draft's sentence, media blobs/paths, and tags in place.
+    /// Updates an existing active draft's sentence, media blobs/paths, and tags in place,
+    /// recording a revision snapshot beforehand whenever any field or media changes.
     ///
     /// Preserves existing values when incoming fields are `None` or empty, and returns
-    /// `Ok(Some(term))` if the draft row exists or `Ok(None)` if not found.
+    /// `Ok(Some(term))` if the active draft row exists or `Ok(None)` if not found.
     pub fn update_media_and_sentence(
         &self,
         id: i64,
@@ -576,13 +1095,14 @@ impl PendingNotesDb {
         let audio_media = read_media_from_path(clean_audio_path, "audio.mp3");
         let image_media = read_media_from_path(clean_image_path, "image.bin");
 
-        let term = {
-            let conn = self.conn.lock();
+        let (term, orphan_blobs) = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
             let existing: Option<(String, Option<String>, Option<String>, Option<String>, String)> =
-                conn.query_row(
+                tx.query_row(
                     "SELECT term, sentence, audio_path, image_path, tags_json
                      FROM pending_notes
-                     WHERE id = ?1",
+                     WHERE id = ?1 AND deleted_at IS NULL",
                     params![id],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
@@ -596,11 +1116,16 @@ impl PendingNotesDb {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .or(prev_sentence);
-            let next_audio_path = clean_audio_path.map(ToOwned::to_owned).or(prev_audio_path);
-            let next_image_path = clean_image_path.map(ToOwned::to_owned).or(prev_image_path);
+                .or_else(|| prev_sentence.clone());
+            let next_audio_path = clean_audio_path
+                .map(ToOwned::to_owned)
+                .or_else(|| prev_audio_path.clone());
+            let next_image_path = clean_image_path
+                .map(ToOwned::to_owned)
+                .or_else(|| prev_image_path.clone());
 
-            let mut merged_tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            let prev_tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            let mut merged_tags = prev_tags.clone();
             for tag in extra_tags {
                 let trimmed = tag.trim();
                 if !trimmed.is_empty() && !merged_tags.iter().any(|t| t == trimmed) {
@@ -609,7 +1134,20 @@ impl PendingNotesDb {
             }
             let tags_json = serde_json::to_string(&merged_tags)?;
 
-            conn.execute(
+            let changed = next_sentence != prev_sentence
+                || next_audio_path != prev_audio_path
+                || next_image_path != prev_image_path
+                || merged_tags != prev_tags
+                || audio_media.is_some()
+                || image_media.is_some();
+
+            if !changed {
+                return Ok(Some(term));
+            }
+
+            snapshot_note_tx(&tx, id, DraftRevisionReason::ExtensionUpdate)?;
+
+            tx.execute(
                 "UPDATE pending_notes
                  SET sentence = ?1, audio_path = ?2, image_path = ?3, tags_json = ?4
                  WHERE id = ?5",
@@ -617,51 +1155,206 @@ impl PendingNotesDb {
             )?;
 
             if let Some(media) = audio_media.as_ref() {
-                conn.execute(
-                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![id, DraftMediaKind::Audio.as_str(), media.filename, media.data],
-                )?;
+                let blob_id = insert_blob(&tx, DraftMediaKind::Audio, &media.filename, &media.data)?;
+                set_note_media_blob(&tx, id, DraftMediaKind::Audio, blob_id)?;
             }
             if let Some(media) = image_media.as_ref() {
-                conn.execute(
-                    "INSERT OR REPLACE INTO pending_note_media (note_id, kind, filename, data)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![id, DraftMediaKind::Image.as_str(), media.filename, media.data],
-                )?;
+                let blob_id = insert_blob(&tx, DraftMediaKind::Image, &media.filename, &media.data)?;
+                set_note_media_blob(&tx, id, DraftMediaKind::Image, blob_id)?;
             }
-            term
+            let orphan_blobs = gc_orphan_blobs(&tx)?;
+            tx.commit()?;
+            (term, orphan_blobs)
         };
 
-        if audio_media.is_some() || image_media.is_some() {
-            let preview_dir = draft_preview_dir();
-            if let Ok(entries) = fs::read_dir(&preview_dir) {
-                let audio_prefix = format!("draft_{id}_{}_", DraftMediaKind::Audio.as_str());
-                let image_prefix = format!("draft_{id}_{}_", DraftMediaKind::Image.as_str());
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let s = name.to_string_lossy();
-                    if (audio_media.is_some() && s.starts_with(&audio_prefix))
-                        || (image_media.is_some() && s.starts_with(&image_prefix))
-                    {
-                        let _ = fs::remove_file(entry.path());
-                    }
-                }
-            }
-        }
+        remove_blob_preview_files(&orphan_blobs);
 
         Ok(Some(term))
     }
 
-    /// Removes a draft by row ID (along with any persisted media blobs and preview cache files).
-    pub fn delete(&self, id: i64) -> anyhow::Result<()> {
-        {
-            let conn = self.conn.lock();
-            conn.execute("DELETE FROM pending_note_media WHERE note_id = ?1", params![id])?;
-            conn.execute("DELETE FROM pending_notes WHERE id = ?1", params![id])?;
-            self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+    /// Lists saved point-in-time revisions for `note_id`, ordered newest-first.
+    pub fn list_revisions(&self, note_id: i64) -> anyhow::Result<Vec<DraftRevision>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, note_id, created_at, reason, term, reading, definition, sentence,
+                    audio_path, image_path, audio_blob_id, image_blob_id, tags_json, serialized_entry_json
+             FROM pending_note_revisions
+             WHERE note_id = ?1
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![note_id], row_to_revision)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
+        Ok(out)
+    }
 
+    /// Restores an active draft note to a previously captured revision, snapshotting the
+    /// current state first so the restore itself can be undone.
+    pub fn restore_revision(
+        &self,
+        note_id: i64,
+        revision_id: i64,
+    ) -> anyhow::Result<Option<DraftNote>> {
+        let (restored, orphan_blobs) = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            let rev: Option<DraftRevision> = tx
+                .query_row(
+                    "SELECT id, note_id, created_at, reason, term, reading, definition, sentence,
+                            audio_path, image_path, audio_blob_id, image_blob_id, tags_json, serialized_entry_json
+                     FROM pending_note_revisions
+                     WHERE id = ?1 AND note_id = ?2",
+                    params![revision_id, note_id],
+                    row_to_revision,
+                )
+                .optional()?;
+            let Some(rev) = rev else {
+                return Ok(None);
+            };
+
+            if snapshot_note_tx(&tx, note_id, DraftRevisionReason::Restore)?.is_none() {
+                return Ok(None);
+            }
+
+            let tags_json = serde_json::to_string(&rev.tags)?;
+            tx.execute(
+                "UPDATE pending_notes
+                 SET term = ?1,
+                     reading = ?2,
+                     definition = ?3,
+                     sentence = ?4,
+                     audio_path = ?5,
+                     image_path = ?6,
+                     tags_json = ?7,
+                     serialized_entry_json = COALESCE(?8, serialized_entry_json)
+                 WHERE id = ?9 AND deleted_at IS NULL",
+                params![
+                    rev.term,
+                    rev.reading,
+                    rev.definition,
+                    rev.sentence,
+                    rev.audio_path,
+                    rev.image_path,
+                    tags_json,
+                    rev.serialized_entry_json,
+                    note_id,
+                ],
+            )?;
+
+            match rev.audio_blob_id {
+                Some(blob_id) => set_note_media_blob(&tx, note_id, DraftMediaKind::Audio, blob_id)?,
+                None => clear_note_media(&tx, note_id, DraftMediaKind::Audio)?,
+            }
+            match rev.image_blob_id {
+                Some(blob_id) => set_note_media_blob(&tx, note_id, DraftMediaKind::Image, blob_id)?,
+                None => clear_note_media(&tx, note_id, DraftMediaKind::Image)?,
+            }
+
+            let orphan_blobs = gc_orphan_blobs(&tx)?;
+            let restored = query_draft_by_id(&tx, note_id, true)?;
+            tx.commit()?;
+            self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+            (restored, orphan_blobs)
+        };
+        remove_blob_preview_files(&orphan_blobs);
+        Ok(restored)
+    }
+
+    /// Moves an active draft note to Recently Deleted, preserving its revisions and media blobs.
+    pub fn soft_delete(&self, id: i64) -> anyhow::Result<bool> {
+        let (deleted, orphan_blobs) = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            let profile: Option<String> = tx
+                .query_row(
+                    "SELECT profile FROM pending_notes WHERE id = ?1 AND deleted_at IS NULL",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(profile) = profile else {
+                return Ok(false);
+            };
+
+            tx.execute(
+                "UPDATE pending_notes SET deleted_at = ?1 WHERE id = ?2",
+                params![unix_now_secs(), id],
+            )?;
+
+            tx.execute(
+                "DELETE FROM pending_notes
+                 WHERE profile = ?1
+                   AND deleted_at IS NOT NULL
+                   AND id NOT IN (
+                       SELECT id FROM pending_notes
+                       WHERE profile = ?1 AND deleted_at IS NOT NULL
+                       ORDER BY deleted_at DESC, id DESC
+                       LIMIT ?2
+                   )",
+                params![profile, MAX_DELETED_NOTES_PER_PROFILE as i64],
+            )?;
+
+            let orphan_blobs = gc_orphan_blobs(&tx)?;
+            tx.commit()?;
+            self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+            (true, orphan_blobs)
+        };
+        remove_blob_preview_files(&orphan_blobs);
+        Ok(deleted)
+    }
+
+    /// Restores a soft-deleted draft note back to the active queue.
+    pub fn restore_deleted(&self, id: i64) -> anyhow::Result<Option<DraftNote>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let updated = tx.execute(
+            "UPDATE pending_notes SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+            params![id],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let restored = query_draft_by_id(&tx, id, true)?;
+        tx.commit()?;
+        self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+        Ok(restored)
+    }
+
+    /// Permanently removes all soft-deleted drafts for `profile`, returning the count removed.
+    pub fn purge_deleted_for_profile(&self, profile: &str) -> anyhow::Result<usize> {
+        let profile = normalize_profile(Some(profile));
+        let (removed, orphan_blobs) = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            let removed = tx.execute(
+                "DELETE FROM pending_notes WHERE profile = ?1 AND deleted_at IS NOT NULL",
+                params![profile],
+            )?;
+            let orphan_blobs = gc_orphan_blobs(&tx)?;
+            tx.commit()?;
+            (removed, orphan_blobs)
+        };
+        remove_blob_preview_files(&orphan_blobs);
+        Ok(removed)
+    }
+
+    /// Permanently removes a draft by row ID (along with its revisions, orphaned media blobs,
+    /// and preview cache files).
+    pub fn delete(&self, id: i64) -> anyhow::Result<()> {
+        let orphan_blobs = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM pending_note_media WHERE note_id = ?1", params![id])?;
+            tx.execute("DELETE FROM pending_notes WHERE id = ?1", params![id])?;
+            let orphan_blobs = gc_orphan_blobs(&tx)?;
+            tx.commit()?;
+            self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+            orphan_blobs
+        };
+
+        remove_blob_preview_files(&orphan_blobs);
         let preview_dir = draft_preview_dir();
         if let Ok(entries) = fs::read_dir(&preview_dir) {
             let prefix = format!("draft_{id}_");
@@ -675,22 +1368,37 @@ impl PendingNotesDb {
         Ok(())
     }
 
-    /// Returns the total number of queued drafts across all profiles.
+    /// Returns the total number of active queued drafts across all profiles.
     pub fn count(&self) -> usize {
         let conn = self.conn.lock();
-        conn.query_row("SELECT COUNT(*) FROM pending_notes", [], |row| {
-            row.get::<_, i64>(0)
-        })
+        conn.query_row(
+            "SELECT COUNT(*) FROM pending_notes WHERE deleted_at IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
         .unwrap_or(0)
         .max(0) as usize
     }
 
-    /// Returns the number of queued drafts for `profile`.
+    /// Returns the number of active queued drafts for `profile`.
     pub fn count_for_profile(&self, profile: &str) -> usize {
         let profile = normalize_profile(Some(profile));
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT COUNT(*) FROM pending_notes WHERE profile = ?1",
+            "SELECT COUNT(*) FROM pending_notes WHERE profile = ?1 AND deleted_at IS NULL",
+            params![profile],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+    }
+
+    /// Returns the number of soft-deleted drafts in Recently Deleted for `profile`.
+    pub fn count_deleted_for_profile(&self, profile: &str) -> usize {
+        let profile = normalize_profile(Some(profile));
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM pending_notes WHERE profile = ?1 AND deleted_at IS NOT NULL",
             params![profile],
             |row| row.get::<_, i64>(0),
         )
@@ -721,7 +1429,9 @@ impl PendingNotesDb {
 }
 
 fn query_drafted_cache(conn: &Connection) -> DraftedTermsByProfile {
-    let Ok(mut stmt) = conn.prepare("SELECT DISTINCT profile, term FROM pending_notes") else {
+    let Ok(mut stmt) =
+        conn.prepare("SELECT DISTINCT profile, term FROM pending_notes WHERE deleted_at IS NULL")
+    else {
         return DraftedTermsByProfile::new();
     };
     let Ok(rows) = stmt.query_map([], |row| {
@@ -1286,6 +1996,315 @@ mod tests {
             db.get_media(id2, DraftMediaKind::Image).unwrap().unwrap().data,
             b"NEW_IMAGE_BYTES"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extension_overwrite_snapshots_and_restore_restores_text_media_and_clears_absent_media() {
+        use super::{DraftMediaKind, DraftRevisionReason};
+
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_draft_rev_restore_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let audio_v1 = dir.join("v1.mp3");
+        let audio_v2 = dir.join("v2.mp3");
+        let image_v2 = dir.join("v2.webp");
+        std::fs::write(&audio_v1, b"AUDIO_V1").unwrap();
+        std::fs::write(&audio_v2, b"AUDIO_V2").unwrap();
+        std::fs::write(&image_v2, b"IMAGE_V2").unwrap();
+
+        let db = PendingNotesDb::in_memory().expect("in-memory db");
+        let id = db
+            .insert_payload(&DraftNotePayload {
+                term: "agua".to_string(),
+                reading: String::new(),
+                definition: "water".to_string(),
+                sentence: Some("Original sentence".to_string()),
+                audio_path: Some(audio_v1.to_string_lossy().into_owned()),
+                image_path: None,
+                tags: vec!["base".to_string()],
+                serialized_entry_json: Some("{\"keep\":true}".to_string()),
+                profile: Some("Spanish".to_string()),
+            })
+            .expect("insert");
+
+        // No-op extension update creates no revision
+        db.update_media_and_sentence(id, Some("   "), None, None, &["base".to_string()])
+            .expect("noop update");
+        assert!(db.list_revisions(id).unwrap().is_empty());
+
+        // Overwrite with v2 audio, v2 image, and new sentence
+        db.update_media_and_sentence(
+            id,
+            Some("Accidental overwrite sentence"),
+            Some(audio_v2.to_string_lossy().as_ref()),
+            Some(image_v2.to_string_lossy().as_ref()),
+            &["mpv".to_string()],
+        )
+        .expect("overwrite");
+
+        let revs = db.list_revisions(id).unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].reason, DraftRevisionReason::ExtensionUpdate);
+        assert_eq!(revs[0].sentence.as_deref(), Some("Original sentence"));
+        assert_eq!(revs[0].tags, vec!["base".to_string()]);
+        assert!(revs[0].audio_blob_id.is_some());
+        assert!(revs[0].image_blob_id.is_none());
+
+        // Restore v1: brings back v1 audio & sentence, clears v2 image, snapshots v2 as Restore
+        let restored = db
+            .restore_revision(id, revs[0].id)
+            .expect("restore")
+            .expect("restored draft");
+        assert_eq!(restored.sentence.as_deref(), Some("Original sentence"));
+        assert_eq!(restored.tags, vec!["base".to_string()]);
+        assert_eq!(
+            restored.serialized_entry_json.as_deref(),
+            Some("{\"keep\":true}")
+        );
+        assert!(restored.has_audio_blob);
+        assert!(!restored.has_image_blob);
+        assert_eq!(
+            db.get_media(id, DraftMediaKind::Audio).unwrap().unwrap().data,
+            b"AUDIO_V1"
+        );
+        assert!(db.get_media(id, DraftMediaKind::Image).unwrap().is_none());
+
+        // Undo the restore itself!
+        let revs_after = db.list_revisions(id).unwrap();
+        assert_eq!(revs_after.len(), 2);
+        assert_eq!(revs_after[0].reason, DraftRevisionReason::Restore);
+        let re_restored = db
+            .restore_revision(id, revs_after[0].id)
+            .expect("re-restore")
+            .expect("draft");
+        assert_eq!(
+            re_restored.sentence.as_deref(),
+            Some("Accidental overwrite sentence")
+        );
+        assert_eq!(
+            db.get_media(id, DraftMediaKind::Image).unwrap().unwrap().data,
+            b"IMAGE_V2"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_edit_coalescing_and_blob_deduplication() {
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_draft_coalesce_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let img = dir.join("frame.webp");
+        std::fs::write(&img, b"IMAGE_BYTES").unwrap();
+
+        let db = PendingNotesDb::in_memory().expect("in-memory db");
+        let id = db
+            .insert_payload(&DraftNotePayload {
+                term: "casa".to_string(),
+                reading: String::new(),
+                definition: "house".to_string(),
+                sentence: Some("Mi casa".to_string()),
+                audio_path: None,
+                image_path: Some(img.to_string_lossy().into_owned()),
+                tags: Vec::new(),
+                serialized_entry_json: None,
+                profile: None,
+            })
+            .expect("insert");
+
+        // First edit in session records snapshot
+        assert!(
+            db.update_term_and_sentence_with_history(id, "casa", Some("Mi casa nueva"), true)
+                .unwrap()
+        );
+        // Subsequent keystrokes in same session coalesce without creating new revisions
+        assert!(
+            db.update_term_and_sentence_with_history(id, "casa", Some("Mi casa nueva!"), false)
+                .unwrap()
+        );
+        assert!(
+            db.update_term_and_sentence_with_history(id, "casas", Some("Mis casas"), false)
+                .unwrap()
+        );
+
+        let revs = db.list_revisions(id).unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].term, "casa");
+        assert_eq!(revs[0].sentence.as_deref(), Some("Mi casa"));
+
+        // Blob was NOT duplicated across text edits
+        let blob_count: i64 = db
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM pending_note_blobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(blob_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revision_cap_prunes_oldest_and_garbage_collects_orphan_blobs() {
+        use super::{DraftMediaKind, MAX_REVISIONS_PER_NOTE};
+
+        let db = PendingNotesDb::in_memory().expect("in-memory db");
+        let id = db
+            .insert_payload(&sample_payload("tiempo", None))
+            .expect("insert");
+
+        for i in 0..(MAX_REVISIONS_PER_NOTE + 5) {
+            db.put_media(
+                id,
+                DraftMediaKind::Audio,
+                &format!("clip_{i}.mp3"),
+                format!("BYTES_{i}").as_bytes(),
+            )
+            .expect("put media");
+        }
+
+        let revs = db.list_revisions(id).unwrap();
+        assert_eq!(revs.len(), MAX_REVISIONS_PER_NOTE);
+
+        // Live media holds 1 blob + 25 revisions hold 25 distinct blobs = 26 total;
+        // the 5 pruned blobs must have been garbage-collected.
+        let blob_count: i64 = db
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM pending_note_blobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(blob_count, (MAX_REVISIONS_PER_NOTE + 1) as i64);
+    }
+
+    #[test]
+    fn soft_delete_list_restore_and_purge_lifecycle() {
+        let db = PendingNotesDb::in_memory().expect("in-memory db");
+        let id1 = db
+            .insert_payload(&sample_payload("sol", Some("Spanish")))
+            .expect("insert 1");
+        let id2 = db
+            .insert_payload(&sample_payload("luna", Some("Spanish")))
+            .expect("insert 2");
+        db.update_term_and_sentence(id1, "sol", Some("El sol brilla"))
+            .expect("edit 1");
+
+        assert!(db.soft_delete(id1).expect("soft delete"));
+        assert!(!db.soft_delete(id1).expect("already deleted"));
+
+        // Excluded from active queries, cache, and extension updates
+        assert_eq!(db.count_for_profile("Spanish"), 1);
+        assert_eq!(db.count_deleted_for_profile("Spanish"), 1);
+        assert_eq!(db.latest_id_for_profile("Spanish").unwrap(), Some(id2));
+        assert!(!db.drafted_terms_for_profile("Spanish").contains("sol"));
+        assert!(
+            db.update_media_and_sentence(id1, Some("nope"), None, None, &[])
+                .unwrap()
+                .is_none()
+        );
+
+        let deleted = db.list_deleted_for_profile("Spanish").unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, id1);
+        assert!(deleted[0].deleted_at.is_some());
+        assert_eq!(deleted[0].revision_count, 1);
+
+        // Restore brings it back with its revision history intact
+        let restored = db.restore_deleted(id1).unwrap().expect("restored");
+        assert_eq!(restored.deleted_at, None);
+        assert_eq!(restored.revision_count, 1);
+        assert_eq!(db.count_for_profile("Spanish"), 2);
+        assert_eq!(db.count_deleted_for_profile("Spanish"), 0);
+        assert!(db.drafted_terms_for_profile("Spanish").contains("sol"));
+
+        // Soft-delete again and purge
+        assert!(db.soft_delete(id1).unwrap());
+        let purged = db.purge_deleted_for_profile("Spanish").unwrap();
+        assert_eq!(purged, 1);
+        assert_eq!(db.count_deleted_for_profile("Spanish"), 0);
+        assert!(db.list_revisions(id1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_media_table_to_deduped_blobs_and_adds_deleted_at() {
+        use super::DraftMediaKind;
+
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_draft_legacy_media_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("pending_notes.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open raw sqlite");
+            conn.execute(
+                "CREATE TABLE pending_notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    term TEXT NOT NULL,
+                    reading TEXT NOT NULL,
+                    definition TEXT NOT NULL,
+                    sentence TEXT,
+                    audio_path TEXT,
+                    image_path TEXT,
+                    tags_json TEXT NOT NULL,
+                    serialized_entry_json TEXT,
+                    profile TEXT NOT NULL DEFAULT 'Default'
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE pending_note_media (
+                    note_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    data BLOB NOT NULL,
+                    PRIMARY KEY (note_id, kind)
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending_notes
+                    (term, reading, definition, sentence, audio_path, image_path, tags_json, serialized_entry_json, profile)
+                 VALUES ('fuego', '', 'fire', 'El fuego', NULL, NULL, '[]', NULL, 'Spanish')",
+                [],
+            )
+            .unwrap();
+            let nid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO pending_note_media (note_id, kind, filename, data)
+                 VALUES (?1, 'audio', 'fuego.mp3', ?2)",
+                rusqlite::params![nid, b"LEGACY_BLOB_AUDIO".as_slice()],
+            )
+            .unwrap();
+        }
+
+        let db = PendingNotesDb::open(&db_path).expect("open migrated db");
+        let rows = db.list_for_profile("Spanish").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].audio_blob_id.is_some());
+        assert_eq!(rows[0].deleted_at, None);
+        let stored = db.get_media(rows[0].id, DraftMediaKind::Audio).unwrap().unwrap();
+        assert_eq!(stored.filename, "fuego.mp3");
+        assert_eq!(stored.data, b"LEGACY_BLOB_AUDIO");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

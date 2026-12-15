@@ -15,9 +15,55 @@ use yomichan_rs::TermDictionaryEntry;
 pub const DEFAULT_IPC_HOST: &str = "127.0.0.1";
 pub const DEFAULT_IPC_PORT: u16 = 19633;
 
+/// Named UI slot inside `SearchView`'s header bar (next to the profile selector).
+pub const SLOT_SEARCH_HEADER: &str = "search.header";
+/// Named UI slot inside `DictionaryPopupView`'s header bar.
+pub const SLOT_POPUP_HEADER: &str = "popup.header";
+/// Named UI slot inside an external sentence/subtitle toolbar (e.g. `yomichan-mpv`).
+pub const SLOT_SENTENCE_TOOLBAR: &str = "sentence.toolbar";
+
 /// Returns the default loopback IPC socket address (`127.0.0.1:19633`).
 pub fn default_ipc_addr() -> String {
     format!("{DEFAULT_IPC_HOST}:{DEFAULT_IPC_PORT}")
+}
+
+/// Declarative button/action registered by an external extension into host UI slots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiActionDescriptor {
+    pub id: String,
+    pub extension_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub slots: Vec<String>,
+    /// Loopback TCP address (`127.0.0.1:<port>`) where the extension runs `ExtensionActionServer`.
+    pub endpoint: String,
+    #[serde(default)]
+    pub order: i32,
+}
+
+/// Context passed when a host UI slot button or hotkey triggers a registered extension action.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiActionContext {
+    pub action_id: String,
+    pub slot: String,
+    pub text: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub source_lang: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub definition_hint: Option<String>,
+    #[serde(default)]
+    pub anchor: Option<PopupAnchor>,
+    #[serde(default)]
+    pub auto_pin: bool,
 }
 
 /// Draft Anki note sent by an extension to be queued or pushed by `yomichan-app`.
@@ -62,9 +108,10 @@ pub struct PopupAnchor {
 /// Computes `(x, y)` top-left window origin in screen coordinates for a popup of size
 /// `(popup_w, popup_h)` on a display `(display_x, display_y, display_w, display_h)`.
 ///
-/// Opens centered over `anchor.x` and directly above `anchor.top_y` when space permits,
-/// flipping smoothly below `anchor.bottom_y` when placed near the top of the screen.
-pub fn compute_popup_origin(
+/// When `prefer_below` is `false`, opens centered over `anchor.x` and directly above
+/// `anchor.top_y` when space permits, flipping below `anchor.bottom_y` near the top of the screen.
+/// When `prefer_below` is `true`, prefers placing directly below `anchor.bottom_y`.
+fn compute_popup_origin_with_preference(
     anchor: Option<PopupAnchor>,
     popup_w: f32,
     popup_h: f32,
@@ -72,6 +119,7 @@ pub fn compute_popup_origin(
     display_y: f32,
     display_w: f32,
     display_h: f32,
+    prefer_below: bool,
 ) -> (f32, f32) {
     let margin = 12.0;
     let gap = 8.0;
@@ -86,7 +134,13 @@ pub fn compute_popup_origin(
         let min_y = display_y + margin;
         let max_y = (display_y + display_h - popup_h - margin).max(min_y);
 
-        let y = if space_above >= popup_h + gap || space_above >= space_below {
+        let y = if prefer_below {
+            if space_below >= popup_h + gap || space_below >= space_above {
+                (a.bottom_y + gap).clamp(min_y, max_y)
+            } else {
+                (a.top_y - popup_h - gap).clamp(min_y, max_y)
+            }
+        } else if space_above >= popup_h + gap || space_above >= space_below {
             (a.top_y - popup_h - gap).clamp(min_y, max_y)
         } else {
             (a.bottom_y + gap).clamp(min_y, max_y)
@@ -97,6 +151,55 @@ pub fn compute_popup_origin(
         let y = (display_y + display_h - popup_h - 140.0).max(display_y + 24.0);
         (x, y)
     }
+}
+
+/// Computes `(x, y)` top-left window origin in screen coordinates for a popup of size
+/// `(popup_w, popup_h)` on a display `(display_x, display_y, display_w, display_h)`.
+///
+/// Opens centered over `anchor.x` and directly above `anchor.top_y` when space permits,
+/// flipping smoothly below `anchor.bottom_y` when placed near the top of the screen.
+pub fn compute_popup_origin(
+    anchor: Option<PopupAnchor>,
+    popup_w: f32,
+    popup_h: f32,
+    display_x: f32,
+    display_y: f32,
+    display_w: f32,
+    display_h: f32,
+) -> (f32, f32) {
+    compute_popup_origin_with_preference(
+        anchor,
+        popup_w,
+        popup_h,
+        display_x,
+        display_y,
+        display_w,
+        display_h,
+        false,
+    )
+}
+
+/// Same as [`compute_popup_origin`], except it prefers placing the popup directly below
+/// `anchor.bottom_y` (e.g. dropdown-style popups triggered from a header toolbar button).
+pub fn compute_popup_origin_below(
+    anchor: Option<PopupAnchor>,
+    popup_w: f32,
+    popup_h: f32,
+    display_x: f32,
+    display_y: f32,
+    display_w: f32,
+    display_h: f32,
+) -> (f32, f32) {
+    compute_popup_origin_with_preference(
+        anchor,
+        popup_w,
+        popup_h,
+        display_x,
+        display_y,
+        display_w,
+        display_h,
+        true,
+    )
 }
 
 /// Target note store for [`IpcRequest::UpdateLastCard`].
@@ -170,6 +273,21 @@ pub enum IpcRequest {
         #[serde(default)]
         target: UpdateLastCardTarget,
     },
+    RegisterUiActions {
+        extension_id: String,
+        #[serde(default)]
+        actions: Vec<UiActionDescriptor>,
+    },
+    UnregisterUiActions {
+        extension_id: String,
+    },
+    ListUiActions {
+        #[serde(default)]
+        slot: Option<String>,
+    },
+    InvokeUiAction {
+        context: UiActionContext,
+    },
 }
 
 /// Response message returned by `yomichan_ipc`.
@@ -210,6 +328,10 @@ pub enum IpcResponse {
         target: String,
         id: i64,
         term: String,
+    },
+    UiActions {
+        #[serde(default)]
+        actions: Vec<UiActionDescriptor>,
     },
     Error {
         message: String,
@@ -431,6 +553,209 @@ impl IpcClient {
             other => anyhow::bail!("unexpected update_last_card response: {other:?}"),
         }
     }
+
+    pub fn register_ui_actions(
+        &self,
+        extension_id: impl Into<String>,
+        actions: Vec<UiActionDescriptor>,
+    ) -> anyhow::Result<()> {
+        match self.send(&IpcRequest::RegisterUiActions {
+            extension_id: extension_id.into(),
+            actions,
+        })? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected register_ui_actions response: {other:?}"),
+        }
+    }
+
+    pub fn unregister_ui_actions(&self, extension_id: impl Into<String>) -> anyhow::Result<()> {
+        match self.send(&IpcRequest::UnregisterUiActions {
+            extension_id: extension_id.into(),
+        })? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected unregister_ui_actions response: {other:?}"),
+        }
+    }
+
+    pub fn list_ui_actions(&self, slot: Option<&str>) -> anyhow::Result<Vec<UiActionDescriptor>> {
+        match self.send(&IpcRequest::ListUiActions {
+            slot: slot.map(ToOwned::to_owned),
+        })? {
+            IpcResponse::UiActions { actions } => Ok(actions),
+            IpcResponse::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected list_ui_actions response: {other:?}"),
+        }
+    }
+
+    pub fn invoke_ui_action(&self, context: UiActionContext) -> anyhow::Result<()> {
+        match self.send(&IpcRequest::InvokeUiAction { context })? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => anyhow::bail!(message),
+            other => anyhow::bail!("unexpected invoke_ui_action response: {other:?}"),
+        }
+    }
+}
+
+/// Request sent from `yomichan-app` (or another host) to a registered extension's loopback
+/// [`ExtensionActionServer`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExtensionActionRequest {
+    Ping,
+    Invoke {
+        context: UiActionContext,
+    },
+    HidePopup {
+        #[serde(default = "default_true")]
+        force: bool,
+    },
+    ProfileChanged {
+        profile: String,
+        language: String,
+    },
+    Shutdown,
+}
+
+/// Response returned by an extension's [`ExtensionActionServer`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExtensionActionResponse {
+    Pong,
+    Ok,
+    Error { message: String },
+}
+
+pub type ExtensionActionHandler =
+    Arc<dyn Fn(ExtensionActionRequest) -> ExtensionActionResponse + Send + Sync>;
+
+/// Loopback TCP NDJSON server owned by an extension to receive UI action invocations and host
+/// lifecycle events (`HidePopup`, `ProfileChanged`, `Shutdown`).
+pub struct ExtensionActionServer {
+    local_addr: SocketAddr,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl ExtensionActionServer {
+    pub fn start(addr: &str, handler: ExtensionActionHandler) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        let local_addr = listener.local_addr()?;
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = shutdown.clone();
+
+        let accept_thread = thread::Builder::new()
+            .name("yomichan-ext-action-server".to_string())
+            .spawn(move || {
+                while !shutdown_flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            if shutdown_flag.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let h = handler.clone();
+                            thread::spawn(move || handle_extension_client(stream, h));
+                        }
+                        Err(err) => {
+                            if shutdown_flag.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            tracing::warn!("extension action server accept error: {err}");
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            local_addr,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+}
+
+impl Drop for ExtensionActionServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(100));
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_extension_client(stream: TcpStream, handler: ExtensionActionHandler) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let resp = match serde_json::from_str::<ExtensionActionRequest>(trimmed) {
+                    Ok(req) => handler(req),
+                    Err(err) => ExtensionActionResponse::Error {
+                        message: format!("invalid extension action JSON: {err}"),
+                    },
+                };
+                if let Ok(encoded) = serde_json::to_string(&resp) {
+                    if writer.write_all(encoded.as_bytes()).is_err()
+                        || writer.write_all(b"\n").is_err()
+                        || writer.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Sends a single [`ExtensionActionRequest`] to an extension's [`ExtensionActionServer`].
+pub fn send_extension_action(
+    endpoint: &str,
+    req: &ExtensionActionRequest,
+) -> anyhow::Result<ExtensionActionResponse> {
+    let socket_addr: SocketAddr = endpoint.parse()?;
+    let mut stream = TcpStream::connect_timeout(&socket_addr, Duration::from_millis(250))?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+
+    let line = serde_json::to_string(req)?;
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line)?;
+    if n == 0 {
+        anyhow::bail!("extension action server closed connection before responding");
+    }
+    let resp: ExtensionActionResponse = serde_json::from_str(resp_line.trim())?;
+    Ok(resp)
 }
 
 pub type RequestHandler = Arc<dyn Fn(IpcRequest) -> IpcResponse + Send + Sync>;
@@ -548,8 +873,11 @@ mod tests {
     use yomichan_rs::TermDictionaryEntry;
 
     use super::{
-        DraftNotePayload, IpcClient, IpcRequest, IpcResponse, IpcServer, PopupAnchor,
-        UpdateLastCardTarget, compute_popup_origin, decode_entries, encode_entries,
+        DraftNotePayload, ExtensionActionRequest, ExtensionActionResponse, ExtensionActionServer,
+        IpcClient, IpcRequest, IpcResponse, IpcServer, PopupAnchor, SLOT_SEARCH_HEADER,
+        SLOT_SENTENCE_TOOLBAR, UiActionContext, UiActionDescriptor, UpdateLastCardTarget,
+        compute_popup_origin, compute_popup_origin_below, decode_entries, encode_entries,
+        send_extension_action,
     };
 
     #[test]
@@ -635,6 +963,12 @@ mod tests {
                 start_byte: byte_offset,
                 matched_text: "finden".to_string(),
                 matched_byte_len: 6,
+            },
+            IpcRequest::RegisterUiActions { .. }
+            | IpcRequest::UnregisterUiActions { .. }
+            | IpcRequest::InvokeUiAction { .. } => IpcResponse::Ok,
+            IpcRequest::ListUiActions { .. } => IpcResponse::UiActions {
+                actions: Vec::new(),
             },
         });
 
@@ -905,5 +1239,172 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ui_actions_and_extension_action_server_roundtrip() {
+        use std::sync::Mutex;
+
+        let captured: Arc<Mutex<Vec<ExtensionActionRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+        let ext_server = ExtensionActionServer::start(
+            "127.0.0.1:0",
+            Arc::new(move |req| {
+                captured_srv.lock().unwrap().push(req.clone());
+                match req {
+                    ExtensionActionRequest::Ping => ExtensionActionResponse::Pong,
+                    _ => ExtensionActionResponse::Ok,
+                }
+            }),
+        )
+        .expect("start extension action server");
+        let endpoint = ext_server.local_addr().to_string();
+
+        assert!(matches!(
+            send_extension_action(&endpoint, &ExtensionActionRequest::Ping).unwrap(),
+            ExtensionActionResponse::Pong
+        ));
+
+        let registry: Arc<Mutex<Vec<UiActionDescriptor>>> = Arc::new(Mutex::new(Vec::new()));
+        let reg_srv = registry.clone();
+        let host = IpcServer::start(
+            "127.0.0.1:0",
+            Arc::new(move |req| match req {
+                IpcRequest::RegisterUiActions { actions, .. } => {
+                    *reg_srv.lock().unwrap() = actions;
+                    IpcResponse::Ok
+                }
+                IpcRequest::UnregisterUiActions { .. } => {
+                    reg_srv.lock().unwrap().clear();
+                    IpcResponse::Ok
+                }
+                IpcRequest::ListUiActions { slot } => {
+                    let actions = reg_srv
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|a| slot.as_ref().is_none_or(|s| a.slots.contains(s)))
+                        .cloned()
+                        .collect();
+                    IpcResponse::UiActions { actions }
+                }
+                IpcRequest::InvokeUiAction { context } => {
+                    match send_extension_action(
+                        &endpoint,
+                        &ExtensionActionRequest::Invoke { context },
+                    ) {
+                        Ok(ExtensionActionResponse::Ok) => IpcResponse::Ok,
+                        Ok(ExtensionActionResponse::Error { message }) => {
+                            IpcResponse::Error { message }
+                        }
+                        Ok(_) => IpcResponse::Ok,
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                _ => IpcResponse::Error {
+                    message: "unexpected".to_string(),
+                },
+            }),
+        )
+        .expect("start host ipc");
+
+        let client = IpcClient::new(host.local_addr().to_string());
+        let desc = UiActionDescriptor {
+            id: "ollama.open".to_string(),
+            extension_id: "yomichan-ollama".to_string(),
+            label: None,
+            icon: Some("languages".to_string()),
+            tooltip: Some("Translate".to_string()),
+            slots: vec![
+                SLOT_SEARCH_HEADER.to_string(),
+                SLOT_SENTENCE_TOOLBAR.to_string(),
+            ],
+            endpoint: ext_server.local_addr().to_string(),
+            order: 0,
+        };
+        client
+            .register_ui_actions("yomichan-ollama", vec![desc.clone()])
+            .expect("register ui actions");
+
+        let search_actions = client
+            .list_ui_actions(Some(SLOT_SEARCH_HEADER))
+            .expect("list search actions");
+        assert_eq!(search_actions, vec![desc]);
+
+        client
+            .invoke_ui_action(UiActionContext {
+                action_id: "ollama.open".to_string(),
+                slot: SLOT_SENTENCE_TOOLBAR.to_string(),
+                text: "se ha hecho".to_string(),
+                target: Some("se ha".to_string()),
+                source_lang: Some("es".to_string()),
+                profile: Some("Spanish".to_string()),
+                definition_hint: None,
+                anchor: None,
+                auto_pin: false,
+            })
+            .expect("invoke ui action");
+
+        send_extension_action(
+            &ext_server.local_addr().to_string(),
+            &ExtensionActionRequest::HidePopup { force: false },
+        )
+        .expect("hide popup");
+        send_extension_action(
+            &ext_server.local_addr().to_string(),
+            &ExtensionActionRequest::ProfileChanged {
+                profile: "German".to_string(),
+                language: "de".to_string(),
+            },
+        )
+        .expect("profile changed");
+        send_extension_action(
+            &ext_server.local_addr().to_string(),
+            &ExtensionActionRequest::Shutdown,
+        )
+        .expect("shutdown");
+
+        let seen = captured.lock().unwrap();
+        assert!(matches!(seen[0], ExtensionActionRequest::Ping));
+        assert!(matches!(seen[1], ExtensionActionRequest::Invoke { .. }));
+        assert!(matches!(
+            seen[2],
+            ExtensionActionRequest::HidePopup { force: false }
+        ));
+        assert!(matches!(
+            seen[3],
+            ExtensionActionRequest::ProfileChanged { .. }
+        ));
+        assert!(matches!(seen[4], ExtensionActionRequest::Shutdown));
+
+        client
+            .unregister_ui_actions("yomichan-ollama")
+            .expect("unregister");
+        assert!(
+            client
+                .list_ui_actions(None)
+                .expect("list after unregister")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn compute_popup_origin_below_prefers_below_when_space_permits() {
+        let (x, y) = compute_popup_origin_below(
+            Some(PopupAnchor {
+                x: 400.0,
+                top_y: 40.0,
+                bottom_y: 70.0,
+            }),
+            460.0,
+            320.0,
+            0.0,
+            0.0,
+            1920.0,
+            1080.0,
+        );
+        assert_eq!((x, y), (170.0, 78.0));
     }
 }

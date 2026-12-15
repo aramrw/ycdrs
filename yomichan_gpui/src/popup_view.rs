@@ -2,15 +2,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity,
-    FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement as _, Styled, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind, WindowOptions,
+    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, ClickEvent, Context,
+    Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement as _,
+    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind,
+    WindowOptions,
     assets::IconName,
     component::{
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Colorize as _, Icon, Sizable,
         button::{Button, ButtonVariants as _},
         h_flex,
         tag::Tag,
@@ -19,15 +21,22 @@ use gpui_kit::{
     div, px,
 };
 use rapidhash::HashSetExt as _;
-use yomichan_ipc::{PopupAnchor, compute_popup_origin};
+use yomichan_ipc::{
+    PopupAnchor, SLOT_POPUP_HEADER, UiActionContext, compute_popup_origin,
+    compute_popup_origin_below,
+};
 use yomichan_rs::TermDictionaryEntry;
 use yomichan_rs::anki::core::NoteBuildOptions;
 
 use crate::FastHashSet;
 
+use crate::anki_cache::{
+    SessionMineKind, SharedAnkiTermCache, SharedSessionMinedTerms, active_anki_cache_scope,
+};
 use crate::drafts::{PendingNotesDb, SharedLastMinedTarget};
-use crate::lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
+use crate::lookup_view::{LookupResultsEvent, LookupResultsView, MineMode, session_mined_accent_color};
 use crate::service::{LookupOutcome, SharedYomichan, lookup_text};
+use crate::ui_actions::{SharedUiActionRegistry, format_definition_hint, resolve_icon_name};
 use crate::ui_config::SharedUiSettings;
 
 /// Default floating dictionary popup width in logical pixels.
@@ -69,6 +78,8 @@ pub struct DictionaryPopupView {
     focus_handle: FocusHandle,
     pinned: bool,
     anki_check_gen: u64,
+    feedback_banner: Option<(String, bool, u32)>,
+    feedback_gen: u64,
     active_flag: Option<Arc<AtomicBool>>,
     _sub: gpui_kit::Subscription,
 }
@@ -104,8 +115,24 @@ impl DictionaryPopupView {
                         {
                             let _ = this.update(&mut cx, |this, cx| {
                                 this.check_anki_for_outcome(&outcome, cx);
-                                this.results_view
-                                    .update(cx, |v, cx| v.push_recursive_result(outcome, cx));
+                                let active_profile = this.ycd.active_profile_name();
+                                let drafted = this.drafts.drafted_terms_for_profile(&active_profile);
+                                let cached_anki = cx
+                                    .try_global::<SharedAnkiTermCache>()
+                                    .map(|c| c.terms_for_active_profile(&this.ycd));
+                                let session_mined = cx
+                                    .try_global::<SharedSessionMinedTerms>()
+                                    .map(|s| s.snapshot_for_profile(&active_profile));
+                                this.results_view.update(cx, |v, cx| {
+                                    v.push_recursive_result(outcome, cx);
+                                    v.set_drafted_terms(drafted, cx);
+                                    if let Some(anki_terms) = cached_anki {
+                                        v.set_existing_anki_terms(anki_terms, cx);
+                                    }
+                                    if let Some(session) = session_mined {
+                                        v.set_session_mined(session, cx);
+                                    }
+                                });
                             });
                         }
                     }
@@ -133,6 +160,9 @@ impl DictionaryPopupView {
                 let ycd = this.ycd.clone();
                 let drafts = this.drafts.clone();
                 let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
+                let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
+                let session_mined = cx.try_global::<SharedSessionMinedTerms>().cloned();
+                let cache_scope = active_anki_cache_scope(&this.ycd);
                 let profile = this.ycd.active_profile_name();
                 let on_drafts_changed = this.callbacks.on_drafts_changed.clone();
                 let queue_default = this.ui_settings.queue_notes_by_default();
@@ -149,24 +179,37 @@ impl DictionaryPopupView {
                 cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
                     let mut cx = cx.clone();
                     async move {
-                        let (status, added_to_anki, drafted) = cx
+                        let primary_for_bg = primary_term.clone();
+                        let profile_for_bg = profile.clone();
+                        let anki_cache_bg = anki_cache.clone();
+                        let session_mined_bg = session_mined.clone();
+                        let scope_bg = cache_scope.clone();
+
+                        let (ok_kind, status, added_to_anki, drafted, session_count) = cx
                             .background_executor()
                             .spawn(async move {
-                                match mode {
+                                let (ok_kind, status, added_to_anki, drafted) = match mode {
                                     MineMode::SaveDraft => match drafts.insert_entry(
                                         &entry,
                                         sentence.as_deref(),
                                         None,
                                         None,
-                                        &profile,
+                                        &profile_for_bg,
                                     ) {
                                         Ok(id) => {
                                             if let Some(ref tracker) = last_mined {
-                                                tracker.set_draft(id, &profile);
+                                                tracker.set_draft(id, &profile_for_bg);
                                             }
-                                            ("Saved".to_string(), false, true)
+                                            (
+                                                Some(SessionMineKind::DraftSave),
+                                                "Saved".to_string(),
+                                                false,
+                                                true,
+                                            )
                                         }
-                                        Err(derr) => (format!("Draft err: {derr}"), false, false),
+                                        Err(derr) => {
+                                            (None, format!("Draft err: {derr}"), false, false)
+                                        }
                                     },
                                     MineMode::AddDuplicateToAnki => {
                                         let opts = NoteBuildOptions {
@@ -174,8 +217,7 @@ impl DictionaryPopupView {
                                             allow_duplicates: true,
                                             ..Default::default()
                                         };
-                                        let guard = ycd.0.read();
-                                        let anki = guard.anki();
+                                        let anki = ycd.0.read().anki().clone();
                                         match anki
                                             .build_note(&entry, &opts)
                                             .and_then(|n| anki.add_notes(&[n]))
@@ -187,67 +229,108 @@ impl DictionaryPopupView {
                                                 ) {
                                                     tracker.set_anki_note(nid as i64);
                                                 }
-                                                ("Added".to_string(), true, false)
+                                                (
+                                                    Some(SessionMineKind::AnkiDuplicate),
+                                                    "Added".to_string(),
+                                                    true,
+                                                    false,
+                                                )
                                             }
-                                            Err(err) => (format!("Err: {err}"), false, false),
+                                            Err(err) => {
+                                                (None, format!("Err: {err}"), false, false)
+                                            }
                                         }
                                     }
                                     MineMode::Default => {
                                         if queue_default {
-                                            return match drafts.insert_entry(
+                                            match drafts.insert_entry(
                                                 &entry,
                                                 sentence.as_deref(),
                                                 None,
                                                 None,
-                                                &profile,
+                                                &profile_for_bg,
                                             ) {
                                                 Ok(id) => {
                                                     if let Some(ref tracker) = last_mined {
-                                                        tracker.set_draft(id, &profile);
+                                                        tracker.set_draft(id, &profile_for_bg);
                                                     }
-                                                    ("Saved".to_string(), false, true)
-                                                }
-                                                Err(derr) => {
-                                                    (format!("Draft err: {derr}"), false, false)
-                                                }
-                                            };
-                                        }
-                                        match ycd
-                                            .0
-                                            .read()
-                                            .anki()
-                                            .add_entry(&entry, sentence.as_deref())
-                                        {
-                                            Ok(ids) => {
-                                                if let (Some(tracker), Some(&nid)) =
-                                                    (last_mined.as_ref(), ids.first())
-                                                {
-                                                    tracker.set_anki_note(nid as i64);
-                                                }
-                                                ("Added".to_string(), true, false)
-                                            }
-                                            Err(err) => match drafts.insert_entry(
-                                                &entry,
-                                                sentence.as_deref(),
-                                                None,
-                                                None,
-                                                &profile,
-                                            ) {
-                                                Ok(id) => {
-                                                    if let Some(ref tracker) = last_mined {
-                                                        tracker.set_draft(id, &profile);
-                                                    }
-                                                    ("Drafted".to_string(), false, true)
+                                                    (
+                                                        Some(SessionMineKind::DraftSave),
+                                                        "Saved".to_string(),
+                                                        false,
+                                                        true,
+                                                    )
                                                 }
                                                 Err(derr) => (
-                                                    format!("Err: {err} / {derr}"),
+                                                    None,
+                                                    format!("Draft err: {derr}"),
                                                     false,
                                                     false,
                                                 ),
-                                            },
+                                            }
+                                        } else {
+                                            let anki = ycd.0.read().anki().clone();
+                                            match anki.add_entry(&entry, sentence.as_deref()) {
+                                                Ok(ids) => {
+                                                    if let (Some(tracker), Some(&nid)) =
+                                                        (last_mined.as_ref(), ids.first())
+                                                    {
+                                                        tracker.set_anki_note(nid as i64);
+                                                    }
+                                                    (
+                                                        Some(SessionMineKind::AnkiAdd),
+                                                        "Added".to_string(),
+                                                        true,
+                                                        false,
+                                                    )
+                                                }
+                                                Err(err) => match drafts.insert_entry(
+                                                    &entry,
+                                                    sentence.as_deref(),
+                                                    None,
+                                                    None,
+                                                    &profile_for_bg,
+                                                ) {
+                                                    Ok(id) => {
+                                                        if let Some(ref tracker) = last_mined {
+                                                            tracker.set_draft(id, &profile_for_bg);
+                                                        }
+                                                        (
+                                                            Some(SessionMineKind::DraftSave),
+                                                            "Drafted".to_string(),
+                                                            false,
+                                                            true,
+                                                        )
+                                                    }
+                                                    Err(derr) => (
+                                                        None,
+                                                        format!("Err: {err} / {derr}"),
+                                                        false,
+                                                        false,
+                                                    ),
+                                                },
+                                            }
                                         }
                                     }
-                                }
+                                };
+
+                                let session_count = if let Some(kind) = ok_kind {
+                                    if added_to_anki {
+                                        if let (Some(cache), Some(scope)) =
+                                            (&anki_cache_bg, &scope_bg)
+                                        {
+                                            cache.insert_term(scope, &primary_for_bg);
+                                        }
+                                    }
+                                    session_mined_bg
+                                        .as_ref()
+                                        .map(|s| s.record(&profile_for_bg, &primary_for_bg, kind))
+                                        .unwrap_or(1)
+                                } else {
+                                    0
+                                };
+
+                                (ok_kind, status, added_to_anki, drafted, session_count)
                             })
                             .await;
 
@@ -261,13 +344,61 @@ impl DictionaryPopupView {
                             let active_profile = this.ycd.active_profile_name();
                             let drafted_terms =
                                 this.drafts.drafted_terms_for_profile(&active_profile);
+                            let updated_anki = if added_to_anki {
+                                match (&anki_cache, &cache_scope) {
+                                    (Some(cache), Some(scope)) => Some(cache.terms_for_scope(scope)),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let session_snapshot = session_mined
+                                .as_ref()
+                                .map(|s| s.snapshot_for_profile(&active_profile));
+
                             this.results_view.update(cx, |v, cx| {
-                                v.set_anki_status(idx, status, cx);
                                 v.set_drafted_terms(drafted_terms, cx);
-                                if added_to_anki {
-                                    v.mark_term_in_anki(primary_term, cx);
+                                if let Some(terms) = updated_anki {
+                                    v.set_existing_anki_terms(terms, cx);
+                                } else if added_to_anki {
+                                    v.mark_term_in_anki(primary_term.clone(), cx);
+                                }
+                                if let Some(snapshot) = session_snapshot {
+                                    v.set_session_mined(snapshot, cx);
+                                }
+
+                                if let Some(kind) = ok_kind {
+                                    v.clear_anki_status(idx, cx);
+                                    let verb = match kind {
+                                        SessionMineKind::AnkiDuplicate => "Duplicated",
+                                        SessionMineKind::AnkiAdd => "Added",
+                                        SessionMineKind::DraftSave => "Saved",
+                                    };
+                                    v.flash_mine_feedback(
+                                        idx,
+                                        format!("{verb} ×{session_count}"),
+                                        cx,
+                                    );
+                                } else {
+                                    v.set_anki_status(idx, status.clone(), cx);
                                 }
                             });
+
+                            if let Some(kind) = ok_kind {
+                                let verb = match kind {
+                                    SessionMineKind::AnkiDuplicate => "Duplicated",
+                                    SessionMineKind::AnkiAdd => "Added",
+                                    SessionMineKind::DraftSave => "Saved",
+                                };
+                                let banner = if primary_term.trim().is_empty() {
+                                    format!("{verb} ×{session_count}")
+                                } else {
+                                    format!("{verb} 「{primary_term}」 ×{session_count}")
+                                };
+                                this.show_feedback_banner(banner, false, session_count, cx);
+                            } else {
+                                this.show_feedback_banner(status, true, 0, cx);
+                            }
                         });
                     }
                 })
@@ -306,9 +437,40 @@ impl DictionaryPopupView {
             focus_handle,
             pinned: false,
             anki_check_gen: 0,
+            feedback_banner: None,
+            feedback_gen: 0,
             active_flag: None,
             _sub: sub,
         }
+    }
+
+    fn show_feedback_banner(
+        &mut self,
+        text: String,
+        is_error: bool,
+        session_count: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.feedback_banner = Some((text, is_error, session_count));
+        self.feedback_gen = self.feedback_gen.wrapping_add(1);
+        let gen = self.feedback_gen;
+        cx.notify();
+
+        cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1800))
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.feedback_gen == gen && this.feedback_banner.is_some() {
+                        this.feedback_banner = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_result(
@@ -318,14 +480,28 @@ impl DictionaryPopupView {
         cx: &mut Context<Self>,
     ) {
         self.pinned = false;
+        self.feedback_banner = None;
+        self.feedback_gen = self.feedback_gen.wrapping_add(1);
         self.check_anki_for_outcome(&outcome, cx);
         let active_profile = self.ycd.active_profile_name();
         let drafted = self.drafts.drafted_terms_for_profile(&active_profile);
+        let cached_anki = cx
+            .try_global::<SharedAnkiTermCache>()
+            .map(|c| c.terms_for_active_profile(&self.ycd));
+        let session_mined = cx
+            .try_global::<SharedSessionMinedTerms>()
+            .map(|s| s.snapshot_for_profile(&active_profile));
         let queue_default = self.ui_settings.queue_notes_by_default();
         self.results_view.update(cx, |v, cx| {
             v.set_queue_notes_by_default(queue_default, cx);
             v.set_root_result(outcome, sentence, cx);
             v.set_drafted_terms(drafted, cx);
+            if let Some(anki_terms) = cached_anki {
+                v.set_existing_anki_terms(anki_terms, cx);
+            }
+            if let Some(session) = session_mined {
+                v.set_session_mined(session, cx);
+            }
         });
         cx.notify();
     }
@@ -393,23 +569,32 @@ impl DictionaryPopupView {
 
         self.anki_check_gen = self.anki_check_gen.wrapping_add(1);
         let gen = self.anki_check_gen;
-        let ycd = self.ycd.clone();
+        let anki = self.ycd.0.read().anki().clone();
+        let scope = active_anki_cache_scope(&self.ycd);
+        let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
 
         cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                let found: FastHashSet<String> = cx
+                let updated: Option<Arc<FastHashSet<String>>> = cx
                     .background_executor()
                     .spawn(async move {
-                        ycd.0
-                            .read()
-                            .anki()
-                            .find_existing_terms(&terms)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .collect()
+                        let Ok(found_std) = anki.find_existing_terms(&terms) else {
+                            return None;
+                        };
+                        let found: FastHashSet<String> = found_std.into_iter().collect();
+                        if let (Some(cache), Some(scope)) = (&anki_cache, &scope) {
+                            cache.reconcile_checked_terms(scope, &terms, &found);
+                            Some(cache.terms_for_scope(scope))
+                        } else {
+                            Some(Arc::new(found))
+                        }
                     })
                     .await;
+
+                let Some(found) = updated else {
+                    return;
+                };
 
                 let _ = this.update(&mut cx, |this, cx| {
                     if this.anki_check_gen != gen {
@@ -448,7 +633,101 @@ impl DictionaryPopupView {
             header_left = header_left.child(Tag::secondary().small().child("Pinned"));
         }
 
+        if let Some((ref msg, is_error, count)) = self.feedback_banner {
+            if is_error {
+                header_left =
+                    header_left.child(Tag::danger().small().child(SharedString::from(msg.clone())));
+            } else {
+                let base = session_mined_accent_color(count.max(1), cx.theme().mode.is_dark());
+                let transparent = cx.theme().transparent;
+                header_left = header_left.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(base.mix_oklab(transparent, 0.45))
+                        .bg(base.mix_oklab(transparent, 0.2))
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(base)
+                        .child(SharedString::from(msg.clone())),
+                );
+            }
+        }
+
         let mut actions = h_flex().items_center().gap_1();
+        if let Some(reg) = cx.try_global::<SharedUiActionRegistry>() {
+            let slot_actions = reg.list(Some(SLOT_POPUP_HEADER));
+            if !slot_actions.is_empty() {
+                let rv = self.results_view.read(cx);
+                let sentence = rv
+                    .current_sentence()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| open_query.clone());
+                let target = (!open_query.is_empty()).then(|| open_query.clone());
+                let definition_hint = rv
+                    .current()
+                    .and_then(|o| o.entries.first())
+                    .and_then(format_definition_hint);
+                let source_lang = self.ycd.0.read().language().ok();
+                let profile = self.ycd.active_profile_name();
+
+                for (idx, action) in slot_actions.into_iter().enumerate() {
+                    let icon =
+                        resolve_icon_name(action.icon.as_deref()).unwrap_or(IconName::Sparkles);
+                    let mut btn = Button::new(("ext-popup-slot-action", idx))
+                        .outline()
+                        .xsmall();
+                    if action.icon.is_some() || action.label.is_none() {
+                        btn = btn.icon(Icon::new(icon));
+                    }
+                    if let Some(label) = action.label.as_deref().filter(|s| !s.is_empty()) {
+                        btn = btn.label(label.to_string());
+                    }
+                    if let Some(tip) = action.tooltip.as_deref().filter(|s| !s.is_empty()) {
+                        btn = btn.tooltip(tip.to_string());
+                    }
+                    let reg_click = reg.clone();
+                    let action_id = action.id.clone();
+                    let text = sentence.clone();
+                    let tgt = target.clone();
+                    let lang = source_lang.clone();
+                    let prof = profile.clone();
+                    let hint = definition_hint.clone();
+                    actions = actions.child(btn.on_click(move |ev: &ClickEvent, window, cx| {
+                        let wb = window.window_bounds().get_bounds();
+                        let pos = ev.position();
+                        let screen_x = f32::from(wb.origin.x + pos.x);
+                        let screen_y = f32::from(wb.origin.y + pos.y);
+                        let anchor = PopupAnchor {
+                            x: screen_x,
+                            top_y: screen_y - 12.0,
+                            bottom_y: screen_y + 12.0,
+                        };
+                        let ctx = UiActionContext {
+                            action_id: action_id.clone(),
+                            slot: SLOT_POPUP_HEADER.to_string(),
+                            text: text.clone(),
+                            target: tgt.clone(),
+                            source_lang: lang.clone(),
+                            profile: Some(prof.clone()),
+                            definition_hint: hint.clone(),
+                            anchor: Some(anchor),
+                            auto_pin: false,
+                        };
+                        let reg_bg = reg_click.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = reg_bg.invoke(ctx);
+                            })
+                            .detach();
+                    }));
+                }
+            }
+        }
         if let Some(on_open_search) = self.callbacks.on_open_search.clone() {
             actions = actions.child(
                 Button::new("ext-popup-open-app")
@@ -545,6 +824,27 @@ pub fn popup_bounds_for_anchor(
     popup_h: f32,
     cx: &App,
 ) -> Bounds<Pixels> {
+    popup_bounds_for_anchor_with_preference(anchor, popup_w, popup_h, false, cx)
+}
+
+/// Same as [`popup_bounds_for_anchor`], except it prefers placing the popup directly below
+/// `anchor.bottom_y` (ideal for dropdown popups opened from a top header toolbar).
+pub fn popup_bounds_for_anchor_below(
+    anchor: Option<PopupAnchor>,
+    popup_w: f32,
+    popup_h: f32,
+    cx: &App,
+) -> Bounds<Pixels> {
+    popup_bounds_for_anchor_with_preference(anchor, popup_w, popup_h, true, cx)
+}
+
+fn popup_bounds_for_anchor_with_preference(
+    anchor: Option<PopupAnchor>,
+    popup_w: f32,
+    popup_h: f32,
+    prefer_below: bool,
+    cx: &App,
+) -> Bounds<Pixels> {
     let display = anchor
         .and_then(|a| {
             cx.displays().into_iter().find(|d| {
@@ -561,15 +861,27 @@ pub fn popup_bounds_for_anchor(
     match display {
         Some(display) => {
             let b = display.bounds();
-            let (x, y) = compute_popup_origin(
-                anchor,
-                popup_w,
-                popup_h,
-                f32::from(b.origin.x),
-                f32::from(b.origin.y),
-                f32::from(b.size.width),
-                f32::from(b.size.height),
-            );
+            let (x, y) = if prefer_below {
+                compute_popup_origin_below(
+                    anchor,
+                    popup_w,
+                    popup_h,
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                )
+            } else {
+                compute_popup_origin(
+                    anchor,
+                    popup_w,
+                    popup_h,
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height),
+                )
+            };
             Bounds {
                 origin: Point::new(px(x), px(y)),
                 size: Size::new(px(popup_w), px(popup_h)),

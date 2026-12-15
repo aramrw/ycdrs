@@ -29,6 +29,9 @@ use yomichan_rs::settings::core::{AnkiField, AnkiTermFieldType, FieldIndex};
 use yomichan_rs::{TermDictionaryEntry, TermHeadword};
 
 use crate::FastHashSet;
+use crate::anki_cache::{
+    SessionMineKind, SharedAnkiTermCache, SharedSessionMinedTerms, active_anki_cache_scope,
+};
 use crate::drafts::{DraftMediaKind, DraftNote, PendingNotesDb, SharedLastMinedTarget};
 use crate::service::SharedYomichan;
 use crate::toast::push_toast;
@@ -67,6 +70,8 @@ pub struct AnkiView {
     tab: AnkiSubTab,
     active_profile: String,
     pub(crate) drafts: Vec<DraftNote>,
+    pub(crate) deleted_drafts: Vec<DraftNote>,
+    pub(crate) showing_deleted: bool,
     pub(crate) existing_anki_terms: FastHashSet<String>,
     dup_check_gen: u64,
     pub(crate) modal: Option<draft_modal::DraftModalState>,
@@ -110,6 +115,8 @@ impl AnkiView {
             tab: AnkiSubTab::Drafts,
             active_profile: "Default".to_string(),
             drafts: Vec::new(),
+            deleted_drafts: Vec::new(),
+            showing_deleted: false,
             existing_anki_terms: FastHashSet::new(),
             dup_check_gen: 0,
             modal: None,
@@ -124,9 +131,41 @@ impl AnkiView {
             busy: false,
         };
         view.hydrate_cached_anki_options();
+        view.seed_existing_from_cache(cx);
         view.reload_drafts();
         view.connect_and_refresh_anki(true, window, cx);
         view
+    }
+
+    fn seed_existing_from_cache(&mut self, cx: &Context<Self>) {
+        if let Some(cache) = cx.try_global::<SharedAnkiTermCache>() {
+            let cached = cache.terms_for_active_profile(&self.ycd);
+            self.existing_anki_terms = cached.iter().cloned().collect();
+        }
+    }
+
+    fn spawn_anki_cache_sync(&self, cx: &mut Context<Self>) {
+        let Some(anki_cache) = cx.try_global::<SharedAnkiTermCache>().cloned() else {
+            return;
+        };
+        let ycd = self.ycd.clone();
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let ok = cx
+                    .background_executor()
+                    .spawn(async move { anki_cache.sync_active_profile_blocking(&ycd) })
+                    .await
+                    .unwrap_or(false);
+                if ok {
+                    let _ = this.update(&mut cx, |this, cx| {
+                        this.seed_existing_from_cache(cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn with_ui_settings(mut self, ui_settings: SharedUiSettings) -> Self {
@@ -161,6 +200,7 @@ impl AnkiView {
     }
 
     pub fn on_page_opened(&mut self, cx: &mut Context<Self>) {
+        self.seed_existing_from_cache(cx);
         self.reload_drafts();
         if self.check_duplicates_on_open() {
             self.check_all_draft_duplicates(cx);
@@ -180,28 +220,37 @@ impl AnkiView {
         self.dup_check_gen = self.dup_check_gen.wrapping_add(1);
         let gen = self.dup_check_gen;
         if terms.is_empty() {
-            if !self.existing_anki_terms.is_empty() {
-                self.existing_anki_terms.clear();
-            }
+            self.seed_existing_from_cache(cx);
             cx.notify();
             return;
         }
 
-        let ycd = self.ycd.clone();
+        let anki = self.ycd.0.read().anki().clone();
+        let scope = active_anki_cache_scope(&self.ycd);
+        let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
+                let terms_for_query = terms.clone();
                 let res = cx
                     .background_executor()
-                    .spawn(async move { ycd.0.read().anki().find_existing_terms(&terms) })
+                    .spawn(async move { anki.find_existing_terms(&terms_for_query) })
                     .await;
 
-                if let Ok(found) = res {
+                if let Ok(found_std) = res {
+                    let found: FastHashSet<String> = found_std.into_iter().collect();
+                    let next_terms: FastHashSet<String> =
+                        if let (Some(cache), Some(scope)) = (&anki_cache, &scope) {
+                            cache.reconcile_checked_terms(scope, &terms, &found);
+                            cache.terms_for_scope(scope).iter().cloned().collect()
+                        } else {
+                            found
+                        };
                     let _ = this.update(&mut cx, |this, cx| {
                         if this.dup_check_gen != gen {
                             return;
                         }
-                        this.existing_anki_terms = found.into_iter().collect();
+                        this.existing_anki_terms = next_terms;
                         cx.notify();
                     });
                 }
@@ -215,17 +264,23 @@ impl AnkiView {
         if trimmed.is_empty() {
             return;
         }
-        let ycd = self.ycd.clone();
+        let anki = self.ycd.0.read().anki().clone();
+        let scope = active_anki_cache_scope(&self.ycd);
+        let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 let query = vec![trimmed.clone()];
                 let res = cx
                     .background_executor()
-                    .spawn(async move { ycd.0.read().anki().find_existing_terms(&query) })
+                    .spawn(async move { anki.find_existing_terms(&query) })
                     .await;
 
-                if let Ok(found) = res {
+                if let Ok(found_std) = res {
+                    let found: FastHashSet<String> = found_std.into_iter().collect();
+                    if let (Some(cache), Some(scope)) = (&anki_cache, &scope) {
+                        cache.reconcile_checked_terms(scope, &[trimmed.clone()], &found);
+                    }
                     let lower = trimmed.to_lowercase();
                     let exists = found.contains(&trimmed) || found.contains(&lower);
                     let _ = this.update(&mut cx, |this, cx| {
@@ -276,6 +331,14 @@ impl AnkiView {
             .drafts_db
             .list_for_profile(&self.active_profile)
             .unwrap_or_default();
+        self.deleted_drafts = self
+            .drafts_db
+            .list_deleted_for_profile(&self.active_profile)
+            .unwrap_or_default();
+        if self.deleted_drafts.is_empty() {
+            self.showing_deleted = false;
+        }
+        self.sync_open_modal_after_reload();
     }
 
     fn hydrate_cached_anki_options(&mut self) {
@@ -325,6 +388,7 @@ impl AnkiView {
     /// Refreshes Anki port, selected deck/model, and field mappings after switching profiles.
     pub fn reload_for_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_draft_modal(cx);
+        self.showing_deleted = false;
         self.existing_anki_terms.clear();
         let current_port = self
             .ycd
@@ -337,7 +401,9 @@ impl AnkiView {
         self.port_input
             .update(cx, |s, cx| s.set_value(current_port, window, cx));
         self.hydrate_cached_anki_options();
+        self.seed_existing_from_cache(cx);
         self.reload_drafts();
+        self.spawn_anki_cache_sync(cx);
         if self.check_duplicates_on_open() {
             self.check_all_draft_duplicates(cx);
         }
@@ -398,8 +464,10 @@ impl AnkiView {
                 match res {
                     Ok(()) => {
                         this.hydrate_cached_anki_options();
+                        this.seed_existing_from_cache(cx);
                         this.connection_state = AnkiConnectionState::Connected;
                         cx.emit(AnkiViewEvent::ConnectionChanged(true));
+                        this.spawn_anki_cache_sync(cx);
                         if this.check_duplicates_on_open() {
                             this.check_all_draft_duplicates(cx);
                         }
@@ -435,9 +503,13 @@ impl AnkiView {
 
     pub(crate) fn set_selected_deck(&mut self, deck_idx: usize, cx: &mut Context<Self>) {
         self.selected_deck = Some(deck_idx);
-        let guard = self.ycd.0.read();
-        let _ = guard.anki().select_deck(deck_idx);
-        let _ = guard.save_settings();
+        {
+            let guard = self.ycd.0.read();
+            let _ = guard.anki().select_deck(deck_idx);
+            let _ = guard.save_settings();
+        }
+        self.seed_existing_from_cache(cx);
+        self.spawn_anki_cache_sync(cx);
         cx.notify();
     }
 
@@ -510,21 +582,25 @@ impl AnkiView {
         }
 
         let port = self.port_input.read(cx).value().trim().to_string();
-        let guard = self.ycd.0.read();
-        let res = (|| -> anyhow::Result<()> {
-            let anki = guard.anki();
-            if !port.is_empty() {
-                anki.set_port(&port);
-            }
-            anki.select_deck(deck_idx)?;
-            anki.select_model(model_idx)?;
-            anki.set_field_mappings(&indices)?;
-            guard.save_settings().map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(())
-        })();
+        let res = {
+            let guard = self.ycd.0.read();
+            (|| -> anyhow::Result<()> {
+                let anki = guard.anki();
+                if !port.is_empty() {
+                    anki.set_port(&port);
+                }
+                anki.select_deck(deck_idx)?;
+                anki.select_model(model_idx)?;
+                anki.set_field_mappings(&indices)?;
+                guard.save_settings().map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(())
+            })()
+        };
 
         match res {
             Ok(()) => {
+                self.seed_existing_from_cache(cx);
+                self.spawn_anki_cache_sync(cx);
                 push_toast(
                     window,
                     cx,
@@ -575,6 +651,9 @@ impl AnkiView {
         let ycd = self.ycd.clone();
         let drafts_db = self.drafts_db.clone();
         let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
+        let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
+        let session_mined = cx.try_global::<SharedSessionMinedTerms>().cloned();
+        let cache_scope = active_anki_cache_scope(&self.ycd);
         self.busy = true;
         cx.notify();
 
@@ -624,24 +703,17 @@ impl AnkiView {
                         })
                         .collect();
 
-                    let guard = ycd.0.read();
-                    let anki = guard.anki();
+                    let anki = ycd.0.read().anki().clone();
                     let mut pushed = 0usize;
                     let mut skipped_duplicates = 0usize;
                     let mut failed = 0usize;
                     let mut last_err = None;
                     let mut added_ids = Vec::new();
+                    let mut pushed_terms = Vec::new();
                     let mut marked_in_anki = Vec::new();
 
                     for (draft, entry, definition_override) in &resolved {
-                        let current_profile = {
-                            let opts_ptr = guard.options();
-                            let opts = opts_ptr.read();
-                            opts.profiles
-                                .get_index(opts.current_profile)
-                                .map(|(k, _)| k.clone())
-                                .unwrap_or_else(|| crate::drafts::DEFAULT_PROFILE.to_string())
-                        };
+                        let current_profile = ycd.active_profile_name();
                         if current_profile != target_profile {
                             failed += 1;
                             last_err = Some(format!(
@@ -696,6 +768,7 @@ impl AnkiView {
                                     let _ = drafts_db.delete(draft.id);
                                     pushed += 1;
                                     added_ids.push(draft.id);
+                                    pushed_terms.push(draft.term.clone());
                                     marked_in_anki.push(draft.term.clone());
                                 } else {
                                     skipped_duplicates += 1;
@@ -712,6 +785,22 @@ impl AnkiView {
                                     last_err = Some(msg);
                                 }
                             }
+                        }
+                    }
+
+                    if let (Some(cache), Some(scope)) = (&anki_cache, &cache_scope) {
+                        for term in &marked_in_anki {
+                            cache.insert_term(scope, term);
+                        }
+                    }
+                    if let Some(session) = &session_mined {
+                        let kind = if allow_duplicates {
+                            SessionMineKind::AnkiDuplicate
+                        } else {
+                            SessionMineKind::AnkiAdd
+                        };
+                        for term in &pushed_terms {
+                            session.record(&target_profile, term, kind);
                         }
                     }
 
@@ -789,12 +878,85 @@ impl AnkiView {
         if self.modal.as_ref().is_some_and(|m| m.draft_id == id) {
             self.close_draft_modal(cx);
         }
-        let _ = self.drafts_db.delete(id);
+        let deleted_meta = self
+            .drafts
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| (d.profile.clone(), d.term.clone()));
+        let _ = self.drafts_db.soft_delete(id);
+        if let Some((profile, term)) = deleted_meta {
+            if let Some(session) = cx.try_global::<SharedSessionMinedTerms>() {
+                session.decrement_draft(&profile, &term);
+            }
+        }
         if let Some(tracker) = cx.try_global::<SharedLastMinedTarget>() {
             tracker.clear_if_draft(id);
         }
         self.reload_drafts();
-        push_toast(window, cx, Notification::info("Removed draft note."));
+        push_toast(
+            window,
+            cx,
+            Notification::info("Moved note to Recently Deleted."),
+        );
+        cx.emit(AnkiViewEvent::DraftsChanged);
+        cx.notify();
+    }
+
+    pub(crate) fn restore_deleted_draft(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.as_ref().is_some_and(|m| m.draft_id == id) {
+            self.close_draft_modal(cx);
+        }
+        match self.drafts_db.restore_deleted(id) {
+            Ok(Some(restored)) => {
+                self.reload_drafts();
+                self.check_single_draft_duplicate(restored.term, cx);
+                push_toast(window, cx, Notification::success("Restored note to Drafts."));
+                cx.emit(AnkiViewEvent::DraftsChanged);
+                cx.notify();
+            }
+            Ok(None) => {
+                self.reload_drafts();
+                cx.notify();
+            }
+            Err(err) => {
+                push_toast(
+                    window,
+                    cx,
+                    Notification::error(format!("Failed to restore note: {err}")),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn permanently_delete_draft(
+        &mut self,
+        id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.as_ref().is_some_and(|m| m.draft_id == id) {
+            self.close_draft_modal(cx);
+        }
+        let _ = self.drafts_db.delete(id);
+        self.reload_drafts();
+        push_toast(window, cx, Notification::info("Permanently deleted note."));
+        cx.emit(AnkiViewEvent::DraftsChanged);
+        cx.notify();
+    }
+
+    pub(crate) fn empty_deleted_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.as_ref().is_some_and(|m| m.is_deleted) {
+            self.close_draft_modal(cx);
+        }
+        let _ = self.drafts_db.purge_deleted_for_profile(&self.active_profile);
+        self.showing_deleted = false;
+        self.reload_drafts();
+        push_toast(window, cx, Notification::info("Cleared Recently Deleted."));
         cx.emit(AnkiViewEvent::DraftsChanged);
         cx.notify();
     }
@@ -802,6 +964,7 @@ impl AnkiView {
 
 impl Render for AnkiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_pending_external_modal_sync(window, cx);
         let bg = cx.theme().background;
         let header = render_header(self, cx);
 
