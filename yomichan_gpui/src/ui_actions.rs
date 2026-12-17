@@ -157,7 +157,11 @@ impl SharedUiActionRegistry {
         };
 
         match send_extension_action(&endpoint, &ExtensionActionRequest::Invoke { context }) {
-            Ok(ExtensionActionResponse::Ok | ExtensionActionResponse::Pong) => Ok(()),
+            Ok(
+                ExtensionActionResponse::Ok
+                | ExtensionActionResponse::Pong
+                | ExtensionActionResponse::PopupVisibility { .. },
+            ) => Ok(()),
             Ok(ExtensionActionResponse::Error { message }) => Err(message),
             Err(err) => {
                 self.prune_endpoint(&endpoint);
@@ -206,6 +210,28 @@ impl SharedUiActionRegistry {
                 }
             }
         });
+    }
+
+    pub fn set_popups_suspended(&self, suspended: bool) -> bool {
+        let endpoints = self.all_endpoints();
+        let mut any_active = false;
+        for endpoint in endpoints {
+            match send_extension_action(
+                &endpoint,
+                &ExtensionActionRequest::SetPopupSuspended { suspended },
+            ) {
+                Ok(ExtensionActionResponse::PopupVisibility { active }) => {
+                    if active {
+                        any_active = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.prune_endpoint(&endpoint);
+                }
+            }
+        }
+        any_active
     }
 
     pub fn broadcast_shutdown(&self) {

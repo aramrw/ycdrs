@@ -108,9 +108,15 @@ impl SearchView {
             .first()
             .map(|hw| hw.term.clone())
             .unwrap_or_default();
+        let primary_reading = entry
+            .headwords
+            .first()
+            .map(|hw| hw.reading.clone())
+            .unwrap_or_default();
 
         cx.spawn_in(window, async move |this, cx| {
             let primary_for_bg = primary_term.clone();
+            let primary_reading_bg = primary_reading.clone();
             let profile_for_bg = profile.clone();
             let anki_cache_bg = anki_cache.clone();
             let session_mined_bg = session_mined.clone();
@@ -164,8 +170,14 @@ impl SearchView {
                                 }
                             }
                             MineMode::AddDuplicateToAnki => {
+                                let term_audio = crate::term_audio::fetch_for_anki_note(
+                                    &ycd,
+                                    &primary_for_bg,
+                                    &primary_reading_bg,
+                                );
                                 let opts = NoteBuildOptions {
                                     sentence,
+                                    term_audio,
                                     allow_duplicates: true,
                                     ..Default::default()
                                 };
@@ -239,22 +251,42 @@ impl SearchView {
                                         )
                                     }
                                 } else {
+                                    let term_audio = crate::term_audio::fetch_for_anki_note(
+                                        &ycd,
+                                        &primary_for_bg,
+                                        &primary_reading_bg,
+                                    );
+                                    let opts = NoteBuildOptions {
+                                        sentence: sentence.clone(),
+                                        term_audio,
+                                        ..Default::default()
+                                    };
                                     let anki = ycd.0.read().anki().clone();
-                                    match anki.add_entry(&entry, sentence.as_deref()) {
+                                    match anki.build_note(&entry, &opts).and_then(|n| anki.add_notes(&[n])) {
                                         Ok(ids) => {
-                                            if let (Some(tracker), Some(&nid)) =
-                                                (last_mined.as_ref(), ids.first())
-                                            {
-                                                tracker.set_anki_note(nid as i64);
+                                            if let Some(nid) = ids.first().copied().flatten() {
+                                                if let Some(ref tracker) = last_mined {
+                                                    tracker.set_anki_note(nid as i64);
+                                                }
+                                                (
+                                                    Some(SessionMineKind::AnkiAdd),
+                                                    Ok("Added".to_string()),
+                                                    false,
+                                                    true,
+                                                    "Added note to Anki.".to_string(),
+                                                    false,
+                                                )
+                                            } else {
+                                                (
+                                                    None,
+                                                    Err("Duplicate note in Anki".to_string()),
+                                                    false,
+                                                    false,
+                                                    "Duplicate note already exists in Anki."
+                                                        .to_string(),
+                                                    true,
+                                                )
                                             }
-                                            (
-                                                Some(SessionMineKind::AnkiAdd),
-                                                Ok("Added".to_string()),
-                                                false,
-                                                true,
-                                                "Added note to Anki.".to_string(),
-                                                false,
-                                            )
                                         }
                                         Err(err) => {
                                             if let Some(drafts) = drafts_db {

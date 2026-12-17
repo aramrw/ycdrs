@@ -23,6 +23,7 @@ pub mod service;
 pub mod settings_backup;
 pub mod settings_view;
 pub mod shell;
+pub mod term_audio;
 pub mod toast;
 pub mod ui_actions;
 pub mod ui_config;

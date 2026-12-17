@@ -24,7 +24,7 @@ use gpui_kit::{
     px,
 };
 use rapidhash::HashSetExt as _;
-use yomichan_rs::anki::core::{InMemoryMedia, NoteBuildOptions};
+use yomichan_rs::anki::core::{InMemoryMedia, MediaInput, NoteBuildOptions};
 use yomichan_rs::settings::core::{AnkiField, AnkiTermFieldType, FieldIndex};
 use yomichan_rs::{TermDictionaryEntry, TermHeadword};
 
@@ -723,6 +723,11 @@ impl AnkiView {
                             continue;
                         }
 
+                        let term_audio = crate::term_audio::fetch_for_anki_note(
+                            &ycd,
+                            &draft.term,
+                            &draft.reading,
+                        );
                         let audio_blob = drafts_db
                             .get_media(draft.id, DraftMediaKind::Audio)
                             .ok()
@@ -735,22 +740,33 @@ impl AnkiView {
                         let opts = NoteBuildOptions {
                             sentence: draft.sentence.clone(),
                             definition_override: definition_override.clone(),
+                            term_audio,
                             sentence_audio: audio_blob
-                                .is_none()
-                                .then(|| draft.audio_path.as_ref().map(PathBuf::from))
-                                .flatten(),
-                            sentence_audio_data: audio_blob.map(|m| InMemoryMedia {
-                                filename: m.filename,
-                                data: m.data,
-                            }),
+                                .map(|m| {
+                                    MediaInput::Bytes(InMemoryMedia {
+                                        filename: m.filename,
+                                        data: m.data,
+                                    })
+                                })
+                                .or_else(|| {
+                                    draft
+                                        .audio_path
+                                        .as_ref()
+                                        .map(|p| MediaInput::Path(PathBuf::from(p)))
+                                }),
                             image: image_blob
-                                .is_none()
-                                .then(|| draft.image_path.as_ref().map(PathBuf::from))
-                                .flatten(),
-                            image_data: image_blob.map(|m| InMemoryMedia {
-                                filename: m.filename,
-                                data: m.data,
-                            }),
+                                .map(|m| {
+                                    MediaInput::Bytes(InMemoryMedia {
+                                        filename: m.filename,
+                                        data: m.data,
+                                    })
+                                })
+                                .or_else(|| {
+                                    draft
+                                        .image_path
+                                        .as_ref()
+                                        .map(|p| MediaInput::Path(PathBuf::from(p)))
+                                }),
                             extra_tags: draft.tags.clone(),
                             allow_duplicates,
                             ..Default::default()

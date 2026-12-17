@@ -9,7 +9,7 @@ use yomichan_gpui::{
     drafts::payload_from_entry, lookup_at_byte_offset, lookup_text, snap_byte_offset_to_word_start,
 };
 use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor, UpdateLastCardTarget, encode_entries};
-use yomichan_rs::anki::NoteUpdateOptions;
+use yomichan_rs::anki::{MediaInput, NoteUpdateOptions};
 
 pub(crate) enum HostUiEvent {
     OpenSearch {
@@ -166,15 +166,18 @@ pub(crate) fn handle_ipc_request(
             IpcResponse::Ok
         }
         IpcRequest::SetPopupSuspended { suspended } => {
-            let active = popup_active.load(Ordering::Relaxed);
+            let dict_active = popup_active.load(Ordering::Relaxed);
+            let ext_active = ui_actions.set_popups_suspended(suspended);
             if suspended {
-                if !active {
+                if !dict_active {
                     let _ = ui_tx.send(HostUiEvent::SuspendPopup);
                 }
             } else {
                 let _ = ui_tx.send(HostUiEvent::RestorePopup);
             }
-            IpcResponse::PopupVisibility { active }
+            IpcResponse::PopupVisibility {
+                active: dict_active || ext_active,
+            }
         }
         IpcRequest::QueueAnkiDraft { mut draft } => {
             let target_profile = draft
@@ -323,12 +326,14 @@ fn handle_update_last_card(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+                .map(PathBuf::from)
+                .map(MediaInput::Path),
             image: image_path
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+                .map(PathBuf::from)
+                .map(MediaInput::Path),
             extra_tags: tags.clone(),
             ..Default::default()
         };

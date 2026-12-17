@@ -221,6 +221,7 @@ fn main() -> anyhow::Result<()> {
                 let ui_actions_quit = ui_actions_quit.clone();
                 let ext_mgr_quit = ext_mgr_quit.clone();
                 async move {
+                    yomichan_gpui::term_audio::stop_audio();
                     ui_actions_quit.broadcast_shutdown();
                     ext_mgr_quit.stop_all();
                 }

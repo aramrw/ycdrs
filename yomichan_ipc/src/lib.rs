@@ -611,6 +611,9 @@ pub enum ExtensionActionRequest {
         #[serde(default = "default_true")]
         force: bool,
     },
+    SetPopupSuspended {
+        suspended: bool,
+    },
     ProfileChanged {
         profile: String,
         language: String,
@@ -624,6 +627,7 @@ pub enum ExtensionActionRequest {
 pub enum ExtensionActionResponse {
     Pong,
     Ok,
+    PopupVisibility { active: bool },
     Error { message: String },
 }
 
@@ -1253,6 +1257,9 @@ mod tests {
                 captured_srv.lock().unwrap().push(req.clone());
                 match req {
                     ExtensionActionRequest::Ping => ExtensionActionResponse::Pong,
+                    ExtensionActionRequest::SetPopupSuspended { suspended } => {
+                        ExtensionActionResponse::PopupVisibility { active: !suspended }
+                    }
                     _ => ExtensionActionResponse::Ok,
                 }
             }),
@@ -1360,6 +1367,14 @@ mod tests {
             },
         )
         .expect("profile changed");
+        assert!(matches!(
+            send_extension_action(
+                &ext_server.local_addr().to_string(),
+                &ExtensionActionRequest::SetPopupSuspended { suspended: true },
+            )
+            .expect("suspend popup"),
+            ExtensionActionResponse::PopupVisibility { active: false }
+        ));
         send_extension_action(
             &ext_server.local_addr().to_string(),
             &ExtensionActionRequest::Shutdown,
@@ -1377,7 +1392,11 @@ mod tests {
             seen[3],
             ExtensionActionRequest::ProfileChanged { .. }
         ));
-        assert!(matches!(seen[4], ExtensionActionRequest::Shutdown));
+        assert!(matches!(
+            seen[4],
+            ExtensionActionRequest::SetPopupSuspended { suspended: true }
+        ));
+        assert!(matches!(seen[5], ExtensionActionRequest::Shutdown));
 
         client
             .unregister_ui_actions("yomichan-ollama")

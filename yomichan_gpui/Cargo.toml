@@ -10,8 +10,9 @@ description = "Reusable pure-Rust GPUI components and extensible host shell for 
 arc-swap = "1"
 gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
 yomichan_ipc = { path = "../yomichan_ipc" }
-yomichan_rs = { path = "../../yomichan_rs", features = ["anki"] }
+yomichan_rs = { path = "../../yomichan_rs", features = ["anki", "audio"] }
 yomichan_importer = { path = "../../importer", features = ["full"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "mp4", "vorbis", "wav", "flac"] }
 anyhow = "1"
 parking_lot = "0.12"
 rapidhash = "4"
