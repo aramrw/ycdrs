@@ -45,7 +45,7 @@ pub fn pitch_tag(position: u8) -> Tag {
 }
 
 /// Theme-driven color-coded frequency badge (semantic `ColorName`, no hardcoded hex).
-pub fn frequency_tag(dict_alias: &str, rank: i128, display: Option<&str>) -> Tag {
+pub fn frequency_tag(dict_alias: &str, rank: i64, display: Option<&str>) -> Tag {
     let label = display
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| rank.to_string());

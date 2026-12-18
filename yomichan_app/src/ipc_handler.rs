@@ -8,7 +8,7 @@ use yomichan_gpui::{
     SharedSessionMinedTerms, SharedUiActionRegistry, SharedUiSettings, SharedYomichan,
     drafts::payload_from_entry, lookup_at_byte_offset, lookup_text, snap_byte_offset_to_word_start,
 };
-use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor, UpdateLastCardTarget, encode_entries};
+use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor, UpdateLastCardTarget};
 use yomichan_rs::anki::{MediaInput, NoteUpdateOptions};
 
 pub(crate) enum HostUiEvent {
@@ -83,7 +83,7 @@ pub(crate) fn handle_ipc_request(
                     query: outcome.query,
                     matched_text: outcome.matched_text,
                     matched_byte_len: outcome.matched_byte_len,
-                    entries_json: encode_entries(&outcome.entries),
+                    entries: outcome.entries,
                 },
                 Err(err) => IpcResponse::Error {
                     message: err.to_string(),

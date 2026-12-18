@@ -10,7 +10,50 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use yomichan_rs::TermDictionaryEntry;
+
+/// Errors returned by [`IpcClient`], [`IpcServer`], [`ExtensionActionServer`], and
+/// [`send_extension_action`].
+#[derive(Debug, Error)]
+pub enum IpcError {
+    #[error("invalid socket address '{addr}': {source}")]
+    InvalidAddress {
+        addr: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
+    #[error("IPC I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("IPC JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("IPC server closed connection before responding")]
+    ConnectionClosed,
+    #[error("IPC remote error: {0}")]
+    Remote(String),
+    #[error("unexpected IPC response: {0}")]
+    UnexpectedResponse(String),
+}
+
+/// Result alias for `yomichan_ipc` operations.
+pub type IpcResult<T> = Result<T, IpcError>;
+
+/// Matched term span returned by [`IpcClient::hover_search`] and [`IpcClient::show_popup`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoverMatch {
+    pub start_byte: usize,
+    pub matched_text: String,
+    pub matched_byte_len: usize,
+}
+
+/// Updated card metadata returned by [`IpcClient::update_last_card`] and
+/// [`IpcClient::update_last_card_with_target`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardUpdated {
+    pub target: String,
+    pub id: i64,
+    pub term: String,
+}
 
 pub const DEFAULT_IPC_HOST: &str = "127.0.0.1";
 pub const DEFAULT_IPC_PORT: u16 = 19633;
@@ -309,12 +352,8 @@ pub enum IpcResponse {
         query: String,
         matched_text: String,
         matched_byte_len: usize,
-        /// Pre-serialized `TermDictionaryEntry` JSON strings.
-        ///
-        /// Serialized individually to avoid serde's internally-tagged `Content`
-        /// buffering failing on `i128` fields inside `TermDictionaryEntry`.
         #[serde(default)]
-        entries_json: Vec<String>,
+        entries: Vec<TermDictionaryEntry>,
     },
     HoverMatch {
         start_byte: usize,
@@ -336,22 +375,6 @@ pub enum IpcResponse {
     Error {
         message: String,
     },
-}
-
-/// Encodes [`TermDictionaryEntry`] slices as individual JSON strings for [`IpcResponse::LookupResult`].
-pub fn encode_entries(entries: &[TermDictionaryEntry]) -> Vec<String> {
-    entries
-        .iter()
-        .filter_map(|e| serde_json::to_string(e).ok())
-        .collect()
-}
-
-/// Decodes pre-serialized [`TermDictionaryEntry`] strings from [`IpcResponse::LookupResult`].
-pub fn decode_entries(entries_json: &[String]) -> Vec<TermDictionaryEntry> {
-    entries_json
-        .iter()
-        .filter_map(|raw| serde_json::from_str::<TermDictionaryEntry>(raw).ok())
-        .collect()
 }
 
 /// Lightweight synchronous client for talking to `yomichan-app` over loopback TCP.
@@ -376,8 +399,11 @@ impl IpcClient {
     }
 
     /// Sends a single [`IpcRequest`] and reads one [`IpcResponse`].
-    pub fn send(&self, req: &IpcRequest) -> anyhow::Result<IpcResponse> {
-        let socket_addr: SocketAddr = self.addr.parse()?;
+    pub fn send(&self, req: &IpcRequest) -> IpcResult<IpcResponse> {
+        let socket_addr: SocketAddr = self.addr.parse().map_err(|source| IpcError::InvalidAddress {
+            addr: self.addr.clone(),
+            source,
+        })?;
         let mut stream = TcpStream::connect_timeout(&socket_addr, self.connect_timeout)?;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(self.io_timeout))?;
@@ -392,47 +418,53 @@ impl IpcClient {
         let mut resp_line = String::new();
         let n = reader.read_line(&mut resp_line)?;
         if n == 0 {
-            anyhow::bail!("IPC server closed connection before responding");
+            return Err(IpcError::ConnectionClosed);
         }
         let resp: IpcResponse = serde_json::from_str(resp_line.trim())?;
         Ok(resp)
     }
 
-    pub fn ping(&self) -> anyhow::Result<()> {
+    pub fn ping(&self) -> IpcResult<()> {
         match self.send(&IpcRequest::Ping)? {
             IpcResponse::Pong => Ok(()),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected ping response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!("unexpected ping response: {other:?}"))),
         }
     }
 
-    pub fn get_status(&self) -> anyhow::Result<IpcResponse> {
+    pub fn get_status(&self) -> IpcResult<IpcResponse> {
         self.send(&IpcRequest::GetStatus)
     }
 
-    pub fn lookup(&self, text: impl Into<String>, byte_offset: Option<usize>) -> anyhow::Result<IpcResponse> {
+    pub fn lookup(
+        &self,
+        text: impl Into<String>,
+        byte_offset: Option<usize>,
+    ) -> IpcResult<IpcResponse> {
         self.send(&IpcRequest::Lookup {
             text: text.into(),
             byte_offset,
         })
     }
 
-    pub fn open_search(&self, query: impl Into<String>) -> anyhow::Result<()> {
+    pub fn open_search(&self, query: impl Into<String>) -> IpcResult<()> {
         self.open_search_with_focus(query, true)
     }
 
-    pub fn open_search_background(&self, query: impl Into<String>) -> anyhow::Result<()> {
+    pub fn open_search_background(&self, query: impl Into<String>) -> IpcResult<()> {
         self.open_search_with_focus(query, false)
     }
 
-    fn open_search_with_focus(&self, query: impl Into<String>, focus: bool) -> anyhow::Result<()> {
+    fn open_search_with_focus(&self, query: impl Into<String>, focus: bool) -> IpcResult<()> {
         match self.send(&IpcRequest::OpenSearch {
             query: query.into(),
             focus,
         })? {
             IpcResponse::Ok => Ok(()),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected open_search response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected open_search response: {other:?}"
+            ))),
         }
     }
 
@@ -443,7 +475,7 @@ impl IpcClient {
         focus: bool,
         prefer_popup: bool,
         anchor: Option<PopupAnchor>,
-    ) -> anyhow::Result<(usize, String, usize)> {
+    ) -> IpcResult<HoverMatch> {
         match self.send(&IpcRequest::HoverSearch {
             text: text.into(),
             byte_offset,
@@ -455,9 +487,15 @@ impl IpcClient {
                 start_byte,
                 matched_text,
                 matched_byte_len,
-            } => Ok((start_byte, matched_text, matched_byte_len)),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected hover_search response: {other:?}"),
+            } => Ok(HoverMatch {
+                start_byte,
+                matched_text,
+                matched_byte_len,
+            }),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected hover_search response: {other:?}"
+            ))),
         }
     }
 
@@ -467,7 +505,7 @@ impl IpcClient {
         byte_offset: Option<usize>,
         sentence: Option<String>,
         anchor: Option<PopupAnchor>,
-    ) -> anyhow::Result<(usize, String, usize)> {
+    ) -> IpcResult<HoverMatch> {
         match self.send(&IpcRequest::ShowPopup {
             text: text.into(),
             byte_offset,
@@ -478,41 +516,53 @@ impl IpcClient {
                 start_byte,
                 matched_text,
                 matched_byte_len,
-            } => Ok((start_byte, matched_text, matched_byte_len)),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected show_popup response: {other:?}"),
+            } => Ok(HoverMatch {
+                start_byte,
+                matched_text,
+                matched_byte_len,
+            }),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected show_popup response: {other:?}"
+            ))),
         }
     }
 
-    pub fn hide_popup(&self) -> anyhow::Result<()> {
+    pub fn hide_popup(&self) -> IpcResult<()> {
         self.hide_popup_with_force(true)
     }
 
-    pub fn hide_popup_if_unpinned(&self) -> anyhow::Result<()> {
+    pub fn hide_popup_if_unpinned(&self) -> IpcResult<()> {
         self.hide_popup_with_force(false)
     }
 
-    fn hide_popup_with_force(&self, force: bool) -> anyhow::Result<()> {
+    fn hide_popup_with_force(&self, force: bool) -> IpcResult<()> {
         match self.send(&IpcRequest::HidePopup { force })? {
             IpcResponse::Ok => Ok(()),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected hide_popup response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected hide_popup response: {other:?}"
+            ))),
         }
     }
 
-    pub fn set_popup_suspended(&self, suspended: bool) -> anyhow::Result<bool> {
+    pub fn set_popup_suspended(&self, suspended: bool) -> IpcResult<bool> {
         match self.send(&IpcRequest::SetPopupSuspended { suspended })? {
             IpcResponse::PopupVisibility { active } => Ok(active),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected set_popup_suspended response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected set_popup_suspended response: {other:?}"
+            ))),
         }
     }
 
-    pub fn queue_anki_draft(&self, draft: DraftNotePayload) -> anyhow::Result<i64> {
+    pub fn queue_anki_draft(&self, draft: DraftNotePayload) -> IpcResult<i64> {
         match self.send(&IpcRequest::QueueAnkiDraft { draft })? {
             IpcResponse::DraftQueued { id } => Ok(id),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected queue_anki_draft response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected queue_anki_draft response: {other:?}"
+            ))),
         }
     }
 
@@ -522,7 +572,7 @@ impl IpcClient {
         audio_path: Option<String>,
         image_path: Option<String>,
         tags: Vec<String>,
-    ) -> anyhow::Result<(String, i64, String)> {
+    ) -> IpcResult<CardUpdated> {
         self.update_last_card_with_target(
             sentence,
             audio_path,
@@ -539,7 +589,7 @@ impl IpcClient {
         image_path: Option<String>,
         tags: Vec<String>,
         target: UpdateLastCardTarget,
-    ) -> anyhow::Result<(String, i64, String)> {
+    ) -> IpcResult<CardUpdated> {
         match self.send(&IpcRequest::UpdateLastCard {
             sentence,
             audio_path,
@@ -548,9 +598,11 @@ impl IpcClient {
             profile: None,
             target,
         })? {
-            IpcResponse::CardUpdated { target, id, term } => Ok((target, id, term)),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected update_last_card response: {other:?}"),
+            IpcResponse::CardUpdated { target, id, term } => Ok(CardUpdated { target, id, term }),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected update_last_card response: {other:?}"
+            ))),
         }
     }
 
@@ -558,42 +610,50 @@ impl IpcClient {
         &self,
         extension_id: impl Into<String>,
         actions: Vec<UiActionDescriptor>,
-    ) -> anyhow::Result<()> {
+    ) -> IpcResult<()> {
         match self.send(&IpcRequest::RegisterUiActions {
             extension_id: extension_id.into(),
             actions,
         })? {
             IpcResponse::Ok => Ok(()),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected register_ui_actions response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected register_ui_actions response: {other:?}"
+            ))),
         }
     }
 
-    pub fn unregister_ui_actions(&self, extension_id: impl Into<String>) -> anyhow::Result<()> {
+    pub fn unregister_ui_actions(&self, extension_id: impl Into<String>) -> IpcResult<()> {
         match self.send(&IpcRequest::UnregisterUiActions {
             extension_id: extension_id.into(),
         })? {
             IpcResponse::Ok => Ok(()),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected unregister_ui_actions response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected unregister_ui_actions response: {other:?}"
+            ))),
         }
     }
 
-    pub fn list_ui_actions(&self, slot: Option<&str>) -> anyhow::Result<Vec<UiActionDescriptor>> {
+    pub fn list_ui_actions(&self, slot: Option<&str>) -> IpcResult<Vec<UiActionDescriptor>> {
         match self.send(&IpcRequest::ListUiActions {
             slot: slot.map(ToOwned::to_owned),
         })? {
             IpcResponse::UiActions { actions } => Ok(actions),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected list_ui_actions response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected list_ui_actions response: {other:?}"
+            ))),
         }
     }
 
-    pub fn invoke_ui_action(&self, context: UiActionContext) -> anyhow::Result<()> {
+    pub fn invoke_ui_action(&self, context: UiActionContext) -> IpcResult<()> {
         match self.send(&IpcRequest::InvokeUiAction { context })? {
             IpcResponse::Ok => Ok(()),
-            IpcResponse::Error { message } => anyhow::bail!(message),
-            other => anyhow::bail!("unexpected invoke_ui_action response: {other:?}"),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected invoke_ui_action response: {other:?}"
+            ))),
         }
     }
 }
@@ -643,7 +703,7 @@ pub struct ExtensionActionServer {
 }
 
 impl ExtensionActionServer {
-    pub fn start(addr: &str, handler: ExtensionActionHandler) -> anyhow::Result<Self> {
+    pub fn start(addr: &str, handler: ExtensionActionHandler) -> IpcResult<Self> {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
 
@@ -740,8 +800,11 @@ fn handle_extension_client(stream: TcpStream, handler: ExtensionActionHandler) {
 pub fn send_extension_action(
     endpoint: &str,
     req: &ExtensionActionRequest,
-) -> anyhow::Result<ExtensionActionResponse> {
-    let socket_addr: SocketAddr = endpoint.parse()?;
+) -> IpcResult<ExtensionActionResponse> {
+    let socket_addr: SocketAddr = endpoint.parse().map_err(|source| IpcError::InvalidAddress {
+        addr: endpoint.to_string(),
+        source,
+    })?;
     let mut stream = TcpStream::connect_timeout(&socket_addr, Duration::from_millis(250))?;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -756,7 +819,7 @@ pub fn send_extension_action(
     let mut resp_line = String::new();
     let n = reader.read_line(&mut resp_line)?;
     if n == 0 {
-        anyhow::bail!("extension action server closed connection before responding");
+        return Err(IpcError::ConnectionClosed);
     }
     let resp: ExtensionActionResponse = serde_json::from_str(resp_line.trim())?;
     Ok(resp)
@@ -774,7 +837,7 @@ pub struct IpcServer {
 impl IpcServer {
     /// Binds to `addr` (e.g. `"127.0.0.1:19633"` or `"127.0.0.1:0"`) and starts accepting
     /// NDJSON requests on a background thread.
-    pub fn start(addr: &str, handler: RequestHandler) -> anyhow::Result<Self> {
+    pub fn start(addr: &str, handler: RequestHandler) -> IpcResult<Self> {
         let listener = TcpListener::bind(addr)?;
         let local_addr = listener.local_addr()?;
 
@@ -877,10 +940,10 @@ mod tests {
     use yomichan_rs::TermDictionaryEntry;
 
     use super::{
-        DraftNotePayload, ExtensionActionRequest, ExtensionActionResponse, ExtensionActionServer,
-        IpcClient, IpcRequest, IpcResponse, IpcServer, PopupAnchor, SLOT_SEARCH_HEADER,
-        SLOT_SENTENCE_TOOLBAR, UiActionContext, UiActionDescriptor, UpdateLastCardTarget,
-        compute_popup_origin, compute_popup_origin_below, decode_entries, encode_entries,
+        CardUpdated, DraftNotePayload, ExtensionActionRequest, ExtensionActionResponse,
+        ExtensionActionServer, HoverMatch, IpcClient, IpcRequest, IpcResponse, IpcServer,
+        PopupAnchor, SLOT_SEARCH_HEADER, SLOT_SENTENCE_TOOLBAR, UiActionContext,
+        UiActionDescriptor, UpdateLastCardTarget, compute_popup_origin, compute_popup_origin_below,
         send_extension_action,
     };
 
@@ -961,7 +1024,7 @@ mod tests {
                 query: text,
                 matched_text: "schaffen".to_string(),
                 matched_byte_len: 8,
-                entries_json: encode_entries(&[sample_entry.clone()]),
+                entries: vec![sample_entry.clone()],
             },
             IpcRequest::HoverSearch { byte_offset, .. } => IpcResponse::HoverMatch {
                 start_byte: byte_offset,
@@ -1010,7 +1073,11 @@ mod tests {
             .expect("queue draft");
         assert_eq!(draft_id, 42);
 
-        let (upd_target, upd_id, upd_term) = client
+        let CardUpdated {
+            target: upd_target,
+            id: upd_id,
+            term: upd_term,
+        } = client
             .update_last_card(
                 Some("新しい文".to_string()),
                 None,
@@ -1020,7 +1087,11 @@ mod tests {
             .expect("update_last_card");
         assert_eq!((upd_target.as_str(), upd_id, upd_term.as_str()), ("draft", 42, "食べる"));
 
-        let (saved_target, saved_id, saved_term) = client
+        let CardUpdated {
+            target: saved_target,
+            id: saved_id,
+            term: saved_term,
+        } = client
             .update_last_card_with_target(
                 Some("新しい文".to_string()),
                 None,
@@ -1034,7 +1105,11 @@ mod tests {
             ("draft", 42, "食べる")
         );
 
-        let (anki_target, anki_id, anki_term) = client
+        let CardUpdated {
+            target: anki_target,
+            id: anki_id,
+            term: anki_term,
+        } = client
             .update_last_card_with_target(
                 Some("新しい文".to_string()),
                 None,
@@ -1052,7 +1127,11 @@ mod tests {
         client
             .open_search_background("ご飯")
             .expect("open search background");
-        let (start, matched, len) = client
+        let HoverMatch {
+            start_byte: start,
+            matched_text: matched,
+            matched_byte_len: len,
+        } = client
             .hover_search(
                 "wir finden ihn",
                 4,
@@ -1067,7 +1146,11 @@ mod tests {
             .expect("hover_search");
         assert_eq!((start, matched.as_str(), len), (4, "finden", 6));
 
-        let (p_start, p_matched, p_len) = client
+        let HoverMatch {
+            start_byte: p_start,
+            matched_text: p_matched,
+            matched_byte_len: p_len,
+        } = client
             .show_popup(
                 "wir finden ihn",
                 Some(4),
@@ -1087,9 +1170,8 @@ mod tests {
         assert!(client.set_popup_suspended(false).expect("restore popup"));
 
         match client.lookup("schaffen", None).expect("lookup") {
-            IpcResponse::LookupResult { entries_json, .. } => {
-                let decoded = decode_entries(&entries_json);
-                assert_eq!(decoded, vec![expected_entry]);
+            IpcResponse::LookupResult { entries, .. } => {
+                assert_eq!(entries, vec![expected_entry]);
             }
             other => panic!("unexpected lookup response: {other:?}"),
         }

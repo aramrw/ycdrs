@@ -27,12 +27,38 @@ enum PlaybackCmd {
 
 struct TermAudioState {
     client: AudioClient,
-    resolutions_cache: Mutex<FastHashMap<(String, String, String), Vec<SourceResolution>>>,
+    resolutions_cache: Mutex<FastHashMap<(String, String, String, String), Vec<SourceResolution>>>,
     url_audio_cache: Mutex<FastHashMap<String, DownloadedAudio>>,
-    preferred_candidate: Mutex<FastHashMap<(String, String, String), ResolvedAudio>>,
+    preferred_candidate: Mutex<FastHashMap<(String, String, String, String), ResolvedAudio>>,
     next_playback_id: AtomicU64,
     active_playback_id: Arc<AtomicU64>,
     playback_tx: Sender<PlaybackCmd>,
+}
+
+fn audio_sources_fingerprint(opts: &AudioOptions) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = write!(out, "{}:", opts.enable_default_audio_sources);
+    for src in &opts.sources {
+        let _ = write!(out, "{:?}|{}|{};", src.audio_source_type, src.url, src.voice);
+    }
+    out
+}
+
+/// Clears all cached audio resolutions, downloaded audio clips, and pinned speaker selections.
+pub fn clear_audio_cache() {
+    let Ok(state) = audio_state() else {
+        return;
+    };
+    if let Ok(mut c) = state.resolutions_cache.lock() {
+        c.clear();
+    }
+    if let Ok(mut c) = state.url_audio_cache.lock() {
+        c.clear();
+    }
+    if let Ok(mut c) = state.preferred_candidate.lock() {
+        c.clear();
+    }
 }
 
 static TERM_AUDIO_STATE: OnceLock<Result<TermAudioState, String>> = OnceLock::new();
@@ -194,7 +220,13 @@ pub fn resolve_term_audio_sources(
         return Err("No active language set in profile".to_string());
     }
 
-    let key = (language.clone(), term.to_string(), reading.to_string());
+    let fingerprint = audio_sources_fingerprint(&audio_opts);
+    let key = (
+        language.clone(),
+        fingerprint,
+        term.to_string(),
+        reading.to_string(),
+    );
     {
         let cache = state
             .resolutions_cache
@@ -222,11 +254,12 @@ pub fn resolve_term_audio_sources(
 /// Returns the currently pinned/preferred audio URL for `(term, reading)` in the active language, if any.
 pub fn get_preferred_url(ycd: &SharedYomichan, term: &str, reading: &str) -> Option<String> {
     let state = audio_state().ok()?;
-    let (language, _, _) = read_profile_audio_config(ycd).ok()?;
+    let (language, audio_opts, _) = read_profile_audio_config(ycd).ok()?;
     if language.is_empty() {
         return None;
     }
-    let key = (language, term.to_string(), reading.to_string());
+    let fingerprint = audio_sources_fingerprint(&audio_opts);
+    let key = (language, fingerprint, term.to_string(), reading.to_string());
     let preferred = state
         .preferred_candidate
         .lock()
@@ -273,7 +306,8 @@ pub fn fetch_candidate_and_pin(
         }
     };
 
-    let key = (language, term.to_string(), reading.to_string());
+    let fingerprint = audio_sources_fingerprint(&audio_opts);
+    let key = (language, fingerprint, term.to_string(), reading.to_string());
     {
         let mut preferred = state
             .preferred_candidate
@@ -298,7 +332,13 @@ pub fn fetch_term_audio(
         return Err("No active language set in profile".to_string());
     }
 
-    let key = (language.clone(), term.to_string(), reading.to_string());
+    let fingerprint = audio_sources_fingerprint(&audio_opts);
+    let key = (
+        language.clone(),
+        fingerprint,
+        term.to_string(),
+        reading.to_string(),
+    );
 
     let pinned_candidate = {
         let preferred = state
