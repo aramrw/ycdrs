@@ -1,9 +1,8 @@
+mod draft_ops;
 mod draft_modal;
 mod drafts_tab;
 mod header;
 mod setup_tab;
-
-use std::path::PathBuf;
 
 use gpui_kit::{
     AppContext as _, AsyncApp, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
@@ -24,15 +23,11 @@ use gpui_kit::{
     px,
 };
 use rapidhash::HashSetExt as _;
-use yomichan_rs::anki::core::{InMemoryMedia, MediaInput, NoteBuildOptions};
 use yomichan_rs::settings::core::{AnkiField, AnkiTermFieldType, FieldIndex};
-use yomichan_rs::{TermDictionaryEntry, TermHeadword};
 
 use crate::FastHashSet;
-use crate::anki_cache::{
-    SessionMineKind, SharedAnkiTermCache, SharedSessionMinedTerms, active_anki_cache_scope,
-};
-use crate::drafts::{DraftMediaKind, DraftNote, PendingNotesDb, SharedLastMinedTarget};
+use crate::anki_cache::{SharedAnkiTermCache, active_anki_cache_scope};
+use crate::drafts::{DraftNote, PendingNotesDb};
 use crate::service::SharedYomichan;
 use crate::toast::push_toast;
 use crate::ui_config::SharedUiSettings;
@@ -422,6 +417,7 @@ impl AnkiView {
                 AnkiTermFieldType::SentenceAudio(n) => (n, AnkiField::SentenceAudio),
                 AnkiTermFieldType::Image(n) => (n, AnkiField::Image),
                 AnkiTermFieldType::Frequency(n) => (n, AnkiField::Frequency),
+                AnkiTermFieldType::Deinflections(n) => (n, AnkiField::Deinflections),
             };
             if let Some(pos) = self.model_fields.iter().position(|f| f == name) {
                 self.field_mappings[pos] = Some(kind);
@@ -577,6 +573,7 @@ impl AnkiView {
                 AnkiField::SentenceAudio => FieldIndex::SentenceAudio(i),
                 AnkiField::Image => FieldIndex::Image(i),
                 AnkiField::Frequency => FieldIndex::Frequency(i),
+                AnkiField::Deinflections => FieldIndex::Deinflections(i),
             };
             indices.push(fi);
         }
@@ -618,364 +615,6 @@ impl AnkiView {
         cx.notify();
     }
 
-    pub(crate) fn push_drafts(
-        &mut self,
-        only_id: Option<i64>,
-        allow_duplicates: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy {
-            return;
-        }
-        self.auto_save_modal(cx);
-        let target_profile = self.ycd.active_profile_name();
-        let to_push: Vec<DraftNote> = match only_id {
-            Some(id) => self
-                .drafts
-                .iter()
-                .filter(|d| d.id == id && d.profile == target_profile)
-                .cloned()
-                .collect(),
-            None => self
-                .drafts
-                .iter()
-                .filter(|d| d.profile == target_profile)
-                .cloned()
-                .collect(),
-        };
-        if to_push.is_empty() {
-            return;
-        }
-
-        let ycd = self.ycd.clone();
-        let drafts_db = self.drafts_db.clone();
-        let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
-        let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
-        let session_mined = cx.try_global::<SharedSessionMinedTerms>().cloned();
-        let cache_scope = active_anki_cache_scope(&self.ycd);
-        self.busy = true;
-        cx.notify();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let resolved: Vec<(DraftNote, TermDictionaryEntry, Option<String>)> = to_push
-                        .iter()
-                        .map(|draft| {
-                            let from_json = draft
-                                .serialized_entry_json
-                                .as_deref()
-                                .and_then(|raw| serde_json::from_str::<TermDictionaryEntry>(raw).ok());
-                            if let Some(mut entry) = from_json {
-                                let trimmed = draft.term.trim();
-                                if !trimmed.is_empty()
-                                    && entry.headwords.first().map(|h| h.term.as_str())
-                                        != Some(draft.term.as_str())
-                                {
-                                    entry.headwords = vec![TermHeadword {
-                                        index: 0,
-                                        term: draft.term.clone(),
-                                        reading: draft.reading.clone(),
-                                        sources: Vec::new(),
-                                        tags: Vec::new(),
-                                        word_classes: Vec::new(),
-                                    }];
-                                }
-                                return (draft.clone(), entry, None);
-                            }
-
-                            if !draft.term.trim().is_empty() {
-                                if let Ok(outcome) =
-                                    crate::service::lookup_text(&ycd, draft.term.trim())
-                                {
-                                    if let Some(entry) = outcome.entries.into_iter().next() {
-                                        return (draft.clone(), entry, None);
-                                    }
-                                }
-                            }
-
-                            let def_override = (!draft.definition.trim().is_empty())
-                                .then(|| draft.definition.clone());
-                            let synthetic = crate::drafts::synthetic_entry_from_draft(draft);
-                            (draft.clone(), synthetic, def_override)
-                        })
-                        .collect();
-
-                    let anki = ycd.0.read().anki().clone();
-                    let mut pushed = 0usize;
-                    let mut skipped_duplicates = 0usize;
-                    let mut failed = 0usize;
-                    let mut last_err = None;
-                    let mut added_ids = Vec::new();
-                    let mut pushed_terms = Vec::new();
-                    let mut marked_in_anki = Vec::new();
-
-                    for (draft, entry, definition_override) in &resolved {
-                        let current_profile = ycd.active_profile_name();
-                        if current_profile != target_profile {
-                            failed += 1;
-                            last_err = Some(format!(
-                                "Active profile changed from '{}' to '{}' during push; skipped remaining notes.",
-                                target_profile, current_profile
-                            ));
-                            continue;
-                        }
-
-                        let term_audio = crate::term_audio::fetch_for_anki_note(
-                            &ycd,
-                            &draft.term,
-                            &draft.reading,
-                        );
-                        let audio_blob = drafts_db
-                            .get_media(draft.id, DraftMediaKind::Audio)
-                            .ok()
-                            .flatten();
-                        let image_blob = drafts_db
-                            .get_media(draft.id, DraftMediaKind::Image)
-                            .ok()
-                            .flatten();
-
-                        let opts = NoteBuildOptions {
-                            sentence: draft.sentence.clone(),
-                            definition_override: definition_override.clone(),
-                            term_audio,
-                            sentence_audio: audio_blob
-                                .map(|m| {
-                                    MediaInput::Bytes(InMemoryMedia {
-                                        filename: m.filename,
-                                        data: m.data,
-                                    })
-                                })
-                                .or_else(|| {
-                                    draft
-                                        .audio_path
-                                        .as_ref()
-                                        .map(|p| MediaInput::Path(PathBuf::from(p)))
-                                }),
-                            image: image_blob
-                                .map(|m| {
-                                    MediaInput::Bytes(InMemoryMedia {
-                                        filename: m.filename,
-                                        data: m.data,
-                                    })
-                                })
-                                .or_else(|| {
-                                    draft
-                                        .image_path
-                                        .as_ref()
-                                        .map(|p| MediaInput::Path(PathBuf::from(p)))
-                                }),
-                            extra_tags: draft.tags.clone(),
-                            allow_duplicates,
-                            ..Default::default()
-                        };
-
-                        match anki
-                            .build_note(entry, &opts)
-                            .and_then(|note| anki.add_notes(&[note]))
-                        {
-                            Ok(ids) => {
-                                if let Some(nid) = ids.first().copied().flatten() {
-                                    if let Some(ref tracker) = last_mined {
-                                        tracker.set_anki_note(nid as i64);
-                                    }
-                                    let _ = drafts_db.delete(draft.id);
-                                    pushed += 1;
-                                    added_ids.push(draft.id);
-                                    pushed_terms.push(draft.term.clone());
-                                    marked_in_anki.push(draft.term.clone());
-                                } else {
-                                    skipped_duplicates += 1;
-                                    marked_in_anki.push(draft.term.clone());
-                                }
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                if msg.to_ascii_lowercase().contains("duplicate") {
-                                    skipped_duplicates += 1;
-                                    marked_in_anki.push(draft.term.clone());
-                                } else {
-                                    failed += 1;
-                                    last_err = Some(msg);
-                                }
-                            }
-                        }
-                    }
-
-                    if let (Some(cache), Some(scope)) = (&anki_cache, &cache_scope) {
-                        for term in &marked_in_anki {
-                            cache.insert_term(scope, term);
-                        }
-                    }
-                    if let Some(session) = &session_mined {
-                        let kind = if allow_duplicates {
-                            SessionMineKind::AnkiDuplicate
-                        } else {
-                            SessionMineKind::AnkiAdd
-                        };
-                        for term in &pushed_terms {
-                            session.record(&target_profile, term, kind);
-                        }
-                    }
-
-                    (pushed, skipped_duplicates, failed, last_err, added_ids, marked_in_anki)
-                })
-                .await;
-
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                let (pushed, skipped_duplicates, failed, last_err, added_ids, marked_in_anki) = res;
-                for term in marked_in_anki {
-                    let trimmed = term.trim();
-                    if !trimmed.is_empty() {
-                        this.existing_anki_terms.insert(trimmed.to_string());
-                        this.existing_anki_terms.insert(trimmed.to_lowercase());
-                    }
-                }
-                if this
-                    .modal
-                    .as_ref()
-                    .is_some_and(|m| added_ids.contains(&m.draft_id))
-                {
-                    this.close_draft_modal(cx);
-                }
-                this.reload_drafts();
-                if failed == 0 && skipped_duplicates == 0 {
-                    push_toast(
-                        window,
-                        cx,
-                        Notification::success(format!("Pushed {pushed} note(s) to Anki.")),
-                    );
-                } else if failed == 0 && skipped_duplicates > 0 && pushed > 0 {
-                    push_toast(
-                        window,
-                        cx,
-                        Notification::warning(format!(
-                            "Pushed {pushed} note(s), skipped {skipped_duplicates} duplicate(s)."
-                        )),
-                    );
-                } else if failed == 0 && skipped_duplicates > 0 {
-                    push_toast(
-                        window,
-                        cx,
-                        Notification::warning(format!(
-                            "Skipped {skipped_duplicates} duplicate note(s) already in Anki."
-                        )),
-                    );
-                } else if let Some(err) = last_err {
-                    push_toast(
-                        window,
-                        cx,
-                        Notification::error(format!(
-                            "Pushed {pushed}, skipped {skipped_duplicates}, failed {failed}: {err}"
-                        )),
-                    );
-                } else {
-                    push_toast(
-                        window,
-                        cx,
-                        Notification::warning(format!(
-                            "Pushed {pushed}, skipped {skipped_duplicates}, failed {failed}."
-                        )),
-                    );
-                }
-                if pushed > 0 {
-                    cx.emit(AnkiViewEvent::DraftsChanged);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn delete_draft(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.as_ref().is_some_and(|m| m.draft_id == id) {
-            self.close_draft_modal(cx);
-        }
-        let deleted_meta = self
-            .drafts
-            .iter()
-            .find(|d| d.id == id)
-            .map(|d| (d.profile.clone(), d.term.clone()));
-        let _ = self.drafts_db.soft_delete(id);
-        if let Some((profile, term)) = deleted_meta {
-            if let Some(session) = cx.try_global::<SharedSessionMinedTerms>() {
-                session.decrement_draft(&profile, &term);
-            }
-        }
-        if let Some(tracker) = cx.try_global::<SharedLastMinedTarget>() {
-            tracker.clear_if_draft(id);
-        }
-        self.reload_drafts();
-        push_toast(
-            window,
-            cx,
-            Notification::info("Moved note to Recently Deleted."),
-        );
-        cx.emit(AnkiViewEvent::DraftsChanged);
-        cx.notify();
-    }
-
-    pub(crate) fn restore_deleted_draft(
-        &mut self,
-        id: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.modal.as_ref().is_some_and(|m| m.draft_id == id) {
-            self.close_draft_modal(cx);
-        }
-        match self.drafts_db.restore_deleted(id) {
-            Ok(Some(restored)) => {
-                self.reload_drafts();
-                self.check_single_draft_duplicate(restored.term, cx);
-                push_toast(window, cx, Notification::success("Restored note to Drafts."));
-                cx.emit(AnkiViewEvent::DraftsChanged);
-                cx.notify();
-            }
-            Ok(None) => {
-                self.reload_drafts();
-                cx.notify();
-            }
-            Err(err) => {
-                push_toast(
-                    window,
-                    cx,
-                    Notification::error(format!("Failed to restore note: {err}")),
-                );
-            }
-        }
-    }
-
-    pub(crate) fn permanently_delete_draft(
-        &mut self,
-        id: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.modal.as_ref().is_some_and(|m| m.draft_id == id) {
-            self.close_draft_modal(cx);
-        }
-        let _ = self.drafts_db.delete(id);
-        self.reload_drafts();
-        push_toast(window, cx, Notification::info("Permanently deleted note."));
-        cx.emit(AnkiViewEvent::DraftsChanged);
-        cx.notify();
-    }
-
-    pub(crate) fn empty_deleted_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.as_ref().is_some_and(|m| m.is_deleted) {
-            self.close_draft_modal(cx);
-        }
-        let _ = self.drafts_db.purge_deleted_for_profile(&self.active_profile);
-        self.showing_deleted = false;
-        self.reload_drafts();
-        push_toast(window, cx, Notification::info("Cleared Recently Deleted."));
-        cx.emit(AnkiViewEvent::DraftsChanged);
-        cx.notify();
-    }
 }
 
 impl Render for AnkiView {

@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, AsyncApp, ClipboardItem, Context, ElementId, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    AnyElement, App, AsyncApp, AsyncWindowContext, ClipboardItem, Context, ElementId,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window,
     assets::IconName,
     base::SelectableText,
     component::{
@@ -13,7 +14,6 @@ use gpui_kit::{
         h_flex,
         hover_card::HoverCard,
         notification::Notification,
-        scroll::ScrollableElement,
         tag::Tag,
         v_flex,
     },
@@ -23,9 +23,14 @@ use rapidhash::HashSetExt as _;
 use yomichan_importer::dictionary_database::Pronunciation;
 use yomichan_rs::TermDictionaryEntry;
 use yomichan_rs::anki::{DefinitionFormat, format_definitions, format_definitions_with_styles};
-use yomichan_rs::audio::{ResolvedAudio, SourceResolution};
+use yomichan_rs::audio::{AudioSource, ResolvedAudio};
 
 use crate::anki_cache::{SessionTermActivity, SharedSessionMinedTerms};
+use crate::audio_picker::{
+    TermAudioButtonState, TermAudioSourcesState, render_term_audio_sources_menu,
+    term_audio_button_icon,
+};
+use crate::term_audio::{SourceEntryState, SourceMenuItem};
 use crate::css::DomNode;
 use crate::glossary::{
     OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry_with_order,
@@ -98,51 +103,6 @@ fn hover_menu_row(
         .child(label)
 }
 
-/// Audio button playback state for an entry card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AudioButtonState {
-    Idle,
-    Loading,
-    Playing(u64),
-    Unavailable,
-}
-
-/// Resolution state for the Yomitan-style speaker picker menu.
-#[derive(Clone, Debug)]
-enum AudioSourcesState {
-    NotLoaded,
-    Loading,
-    Loaded(Vec<SourceResolution>),
-    Error(String),
-}
-
-fn speaker_menu_row(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    icon_color: gpui_kit::Hsla,
-    label: impl Into<SharedString>,
-    fg: gpui_kit::Hsla,
-    hover_bg: Option<gpui_kit::Hsla>,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let mut row = h_flex()
-        .id(id.into())
-        .w_full()
-        .items_center()
-        .gap_1p5()
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .whitespace_nowrap()
-        .text_xs()
-        .text_color(fg)
-        .child(Icon::new(icon).xsmall().text_color(icon_color))
-        .child(label.into());
-    if let Some(bg) = hover_bg {
-        row = row.cursor_pointer().hover(move |s| s.bg(bg));
-    }
-    row
-}
-
 /// Isolated GPUI view rendering a single dictionary entry card inside [`LookupResultsView`].
 ///
 /// Owns per-card `<details>` expansion state and derived Anki/draft flags so toggling a detail
@@ -164,9 +124,9 @@ pub(super) struct EntryCardView {
     mine_flash_gen: u64,
     copied_feedback: bool,
     copied_gen: u64,
-    audio_state: AudioButtonState,
+    audio_state: TermAudioButtonState,
     audio_gen: u64,
-    audio_sources: AudioSourcesState,
+    audio_sources: TermAudioSourcesState,
     selected_audio_url: Option<String>,
     expanded_details: FastHashSet<String>,
     inflections_expanded: bool,
@@ -210,9 +170,9 @@ impl EntryCardView {
             mine_flash_gen: 0,
             copied_feedback: false,
             copied_gen: 0,
-            audio_state: AudioButtonState::Idle,
+            audio_state: TermAudioButtonState::Idle,
             audio_gen: 0,
-            audio_sources: AudioSourcesState::NotLoaded,
+            audio_sources: TermAudioSourcesState::NotLoaded,
             selected_audio_url: None,
             expanded_details: FastHashSet::new(),
             inflections_expanded: false,
@@ -381,15 +341,15 @@ impl EntryCardView {
 
     fn toggle_term_audio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.audio_state {
-            AudioButtonState::Playing(_) => {
+            TermAudioButtonState::Playing(_) => {
                 crate::term_audio::stop_audio();
                 self.audio_gen = self.audio_gen.wrapping_add(1);
-                self.audio_state = AudioButtonState::Idle;
+                self.audio_state = TermAudioButtonState::Idle;
                 cx.notify();
                 return;
             }
-            AudioButtonState::Loading => return,
-            AudioButtonState::Idle | AudioButtonState::Unavailable => {}
+            TermAudioButtonState::Loading => return,
+            TermAudioButtonState::Idle | TermAudioButtonState::Unavailable => {}
         }
 
         let Some(hw) = self.entry.headwords.first() else {
@@ -406,7 +366,7 @@ impl EntryCardView {
 
         self.audio_gen = self.audio_gen.wrapping_add(1);
         let gen = self.audio_gen;
-        self.audio_state = AudioButtonState::Loading;
+        self.audio_state = TermAudioButtonState::Loading;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -423,61 +383,13 @@ impl EntryCardView {
                 })
                 .await;
 
-            match play_res {
-                Ok((playback_id, audio_url)) => {
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        this.selected_audio_url = Some(audio_url);
-                        if this.audio_gen == gen {
-                            this.audio_state = AudioButtonState::Playing(playback_id);
-                        }
-                        cx.notify();
-                    });
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(80))
-                            .await;
-                        if !crate::term_audio::is_playback_active(playback_id) {
-                            break;
-                        }
-                    }
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        if this.audio_state == AudioButtonState::Playing(playback_id) {
-                            this.audio_state = AudioButtonState::Idle;
-                            cx.notify();
-                        }
-                    });
-                }
-                Err(err) => {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if this.audio_gen == gen {
-                            this.audio_state = AudioButtonState::Unavailable;
-                            push_toast(
-                                window,
-                                cx,
-                                Notification::warning(format!("Audio unavailable for '{term}': {err}")),
-                            );
-                            cx.notify();
-                        }
-                    });
-                    cx.background_executor()
-                        .timer(Duration::from_secs(2))
-                        .await;
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        if this.audio_gen == gen
-                            && this.audio_state == AudioButtonState::Unavailable
-                        {
-                            this.audio_state = AudioButtonState::Idle;
-                            cx.notify();
-                        }
-                    });
-                }
-            }
+            finish_card_audio_playback(this, gen, term, play_res, cx).await;
         })
         .detach();
     }
 
     fn load_audio_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.audio_sources, AudioSourcesState::NotLoaded) {
+        if !matches!(self.audio_sources, TermAudioSourcesState::NotLoaded) {
             return;
         }
         let Some(hw) = self.entry.headwords.first() else {
@@ -492,7 +404,7 @@ impl EntryCardView {
             return;
         };
 
-        self.audio_sources = AudioSourcesState::Loading;
+        self.audio_sources = TermAudioSourcesState::Loading;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -509,7 +421,7 @@ impl EntryCardView {
                     )?;
                     let preferred =
                         crate::term_audio::get_preferred_url(&ycd_bg, &term_bg, &reading_bg);
-                    Ok::<(Vec<SourceResolution>, Option<String>), String>((list, preferred))
+                    Ok::<(Vec<SourceMenuItem>, Option<String>), String>((list, preferred))
                 })
                 .await;
 
@@ -519,13 +431,76 @@ impl EntryCardView {
                         if this.selected_audio_url.is_none() {
                             this.selected_audio_url = preferred;
                         }
-                        this.audio_sources = AudioSourcesState::Loaded(list);
+                        this.audio_sources = TermAudioSourcesState::Loaded(list);
                     }
                     Err(err) => {
-                        this.audio_sources = AudioSourcesState::Error(err);
+                        this.audio_sources = TermAudioSourcesState::Error(err);
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn query_audio_source(
+        &mut self,
+        source: AudioSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hw) = self.entry.headwords.first() else {
+            return;
+        };
+        let term = hw.term.clone();
+        let reading = hw.reading.clone();
+        if term.trim().is_empty() {
+            return;
+        }
+        let Some(ycd) = cx.try_global::<SharedYomichan>().cloned() else {
+            return;
+        };
+
+        self.audio_sources
+            .set_source_state(&source, SourceEntryState::Loading);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let term_bg = term.clone();
+            let reading_bg = reading.clone();
+            let src_bg = source.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::term_audio::resolve_single_term_audio_source(
+                        &ycd,
+                        &src_bg,
+                        &term_bg,
+                        &reading_bg,
+                    )
+                })
+                .await;
+
+            let _ = this.update_in(cx, |this, window, cx| {
+                let resolved = match res {
+                    Ok(state) => state,
+                    Err(err) => SourceEntryState::Resolved {
+                        entries: Vec::new(),
+                        error: Some(err),
+                    },
+                };
+                let first_candidate = match &resolved {
+                    SourceEntryState::Resolved {
+                        entries,
+                        error: None,
+                    } => entries.first().cloned(),
+                    _ => None,
+                };
+                this.audio_sources.set_source_state(&source, resolved);
+                cx.notify();
+                if let Some(cand) = first_candidate {
+                    this.play_audio_candidate(cand, window, cx);
+                }
             });
         })
         .detach();
@@ -551,7 +526,7 @@ impl EntryCardView {
 
         self.audio_gen = self.audio_gen.wrapping_add(1);
         let gen = self.audio_gen;
-        self.audio_state = AudioButtonState::Loading;
+        self.audio_state = TermAudioButtonState::Loading;
         self.selected_audio_url = Some(candidate.url.clone());
         cx.notify();
 
@@ -572,57 +547,64 @@ impl EntryCardView {
                 })
                 .await;
 
-            match play_res {
-                Ok(playback_id) => {
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        this.selected_audio_url = Some(cand_url);
-                        if this.audio_gen == gen {
-                            this.audio_state = AudioButtonState::Playing(playback_id);
-                        }
-                        cx.notify();
-                    });
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(80))
-                            .await;
-                        if !crate::term_audio::is_playback_active(playback_id) {
-                            break;
-                        }
-                    }
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        if this.audio_state == AudioButtonState::Playing(playback_id) {
-                            this.audio_state = AudioButtonState::Idle;
-                            cx.notify();
-                        }
-                    });
-                }
-                Err(err) => {
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if this.audio_gen == gen {
-                            this.audio_state = AudioButtonState::Unavailable;
-                            push_toast(
-                                window,
-                                cx,
-                                Notification::warning(format!("Audio unavailable for '{term}': {err}")),
-                            );
-                            cx.notify();
-                        }
-                    });
-                    cx.background_executor()
-                        .timer(Duration::from_secs(2))
-                        .await;
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        if this.audio_gen == gen
-                            && this.audio_state == AudioButtonState::Unavailable
-                        {
-                            this.audio_state = AudioButtonState::Idle;
-                            cx.notify();
-                        }
-                    });
-                }
-            }
+            let play_res = play_res.map(|id| (id, cand_url));
+            finish_card_audio_playback(this, gen, term, play_res, cx).await;
         })
         .detach();
+    }
+}
+
+async fn finish_card_audio_playback(
+    this: WeakEntity<EntryCardView>,
+    gen: u64,
+    term: String,
+    play_res: Result<(u64, String), String>,
+    cx: &mut AsyncWindowContext,
+) {
+    match play_res {
+        Ok((playback_id, audio_url)) => {
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.selected_audio_url = Some(audio_url);
+                if this.audio_gen == gen {
+                    this.audio_state = TermAudioButtonState::Playing(playback_id);
+                }
+                cx.notify();
+            });
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if !crate::term_audio::is_playback_active(playback_id) {
+                    break;
+                }
+            }
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.audio_state == TermAudioButtonState::Playing(playback_id) {
+                    this.audio_state = TermAudioButtonState::Idle;
+                    cx.notify();
+                }
+            });
+        }
+        Err(err) => {
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.audio_gen == gen {
+                    this.audio_state = TermAudioButtonState::Unavailable;
+                    push_toast(
+                        window,
+                        cx,
+                        Notification::warning(format!("Audio unavailable for '{term}': {err}")),
+                    );
+                    cx.notify();
+                }
+            });
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.audio_gen == gen && this.audio_state == TermAudioButtonState::Unavailable {
+                    this.audio_state = TermAudioButtonState::Idle;
+                    cx.notify();
+                }
+            });
+        }
     }
 }
 
@@ -760,18 +742,7 @@ impl Render for EntryCardView {
             .map(|hw| hw.term.clone())
             .unwrap_or_default();
 
-        let audio_icon = match self.audio_state {
-            AudioButtonState::Idle => Icon::new(IconName::Play).text_color(muted),
-            AudioButtonState::Loading => {
-                Icon::new(IconName::LoaderCircle).text_color(cx.theme().primary)
-            }
-            AudioButtonState::Playing(_) => {
-                Icon::new(IconName::Square).text_color(cx.theme().primary)
-            }
-            AudioButtonState::Unavailable => {
-                Icon::new(IconName::Play).text_color(cx.theme().danger)
-            }
-        };
+        let audio_icon = term_audio_button_icon(self.audio_state, cx);
         let audio_trigger = Button::new(ElementId::Name(
             format!("play-audio-btn-{}-{entry_idx}", self.card_gen).into(),
         ))
@@ -793,111 +764,35 @@ impl Render for EntryCardView {
         .p_1()
         .trigger(audio_trigger)
         .content(move |_, window, cx| {
-            let item_fg = cx.theme().foreground;
-            let item_muted = cx.theme().muted_foreground;
-            let item_hover = cx.theme().accent;
-            let item_success = cx.theme().success;
-            let item_danger = cx.theme().danger;
-
             let (sources_state, selected_url) = {
                 let guard = card_for_audio_menu.read(cx);
                 (guard.audio_sources.clone(), guard.selected_audio_url.clone())
             };
-
-            match sources_state {
-                AudioSourcesState::NotLoaded => {
-                    let card_to_load = card_for_audio_menu.clone();
-                    window.defer(cx, move |window, cx| {
-                        card_to_load.update(cx, |this, cx| {
-                            this.load_audio_sources(window, cx);
-                        });
+            let card_to_load = card_for_audio_menu.clone();
+            let card_for_query = card_for_audio_menu.clone();
+            let card_for_click = card_for_audio_menu.clone();
+            render_term_audio_sources_menu(
+                format!("audio-{card_gen}-{entry_idx}"),
+                sources_state,
+                selected_url,
+                move |window, cx| {
+                    card_to_load.update(cx, |this, cx| {
+                        this.load_audio_sources(window, cx);
                     });
-                    speaker_menu_row(
-                        ElementId::Name(format!("audio-loading-{card_gen}-{entry_idx}").into()),
-                        IconName::LoaderCircle,
-                        item_muted,
-                        "Loading audio sources…",
-                        item_muted,
-                        None,
-                    )
-                    .into_any_element()
-                }
-                AudioSourcesState::Loading => speaker_menu_row(
-                    ElementId::Name(format!("audio-loading-{card_gen}-{entry_idx}").into()),
-                    IconName::LoaderCircle,
-                    item_muted,
-                    "Loading audio sources…",
-                    item_muted,
-                    None,
-                )
-                .into_any_element(),
-                AudioSourcesState::Error(msg) => div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(item_danger)
-                    .child(msg)
-                    .into_any_element(),
-                AudioSourcesState::Loaded(resolutions) => {
-                    let mut list = v_flex().gap_0p5().max_h(px(260.0)).overflow_y_scrollbar();
-                    let mut row_idx = 0usize;
-                    for res in resolutions {
-                        let source_label = res.source.display_name();
-                        if res.entries.is_empty() || res.error.is_some() {
-                            list = list.child(speaker_menu_row(
-                                ElementId::Name(
-                                    format!("audio-src-{card_gen}-{entry_idx}-{row_idx}").into(),
-                                ),
-                                IconName::Close,
-                                item_danger,
-                                source_label,
-                                item_muted,
-                                None,
-                            ));
-                            row_idx += 1;
-                            continue;
-                        }
-
-                        let multi = res.entries.len() > 1;
-                        for (i, candidate) in res.entries.into_iter().enumerate() {
-                            let is_selected = selected_url.as_deref() == Some(candidate.url.as_str());
-                            let label = match (multi, candidate.name.as_deref()) {
-                                (true, Some(name)) => format!("{source_label} {}: {name}", i + 1),
-                                (true, None) => format!("{source_label} {}", i + 1),
-                                (false, Some(name)) => format!("{source_label}: {name}"),
-                                (false, None) => source_label.to_string(),
-                            };
-                            let (icon, icon_color, text_color) = if is_selected {
-                                (IconName::Check, item_success, item_fg)
-                            } else {
-                                (IconName::Play, item_muted, item_fg)
-                            };
-                            let card_for_click = card_for_audio_menu.clone();
-                            list = list.child(
-                                speaker_menu_row(
-                                    ElementId::Name(
-                                        format!("audio-src-{card_gen}-{entry_idx}-{row_idx}")
-                                            .into(),
-                                    ),
-                                    icon,
-                                    icon_color,
-                                    label,
-                                    text_color,
-                                    Some(item_hover),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    let cand = candidate.clone();
-                                    card_for_click.update(cx, |this, cx| {
-                                        this.play_audio_candidate(cand, window, cx);
-                                    });
-                                }),
-                            );
-                            row_idx += 1;
-                        }
-                    }
-                    list.into_any_element()
-                }
-            }
+                },
+                move |src, window, cx| {
+                    card_for_query.update(cx, |this, cx| {
+                        this.query_audio_source(src, window, cx);
+                    });
+                },
+                move |cand, window, cx| {
+                    card_for_click.update(cx, |this, cx| {
+                        this.play_audio_candidate(cand, window, cx);
+                    });
+                },
+                window,
+                cx,
+            )
         });
 
         let mut headwords_row = h_flex()

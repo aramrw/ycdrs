@@ -16,6 +16,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
+use crate::anki_term_search::AnkiNoteMatch;
 use crate::drafts::format_relative_time;
 
 use super::AnkiView;
@@ -26,6 +27,7 @@ pub(super) fn render_draft_action_control(
     id: i64,
     term: String,
     exists_in_anki: bool,
+    overwrite_target: Option<AnkiNoteMatch>,
     id_prefix: &'static str,
     cx: &mut Context<AnkiView>,
 ) -> AnyElement {
@@ -34,7 +36,17 @@ pub(super) fn render_draft_action_control(
     let term_trigger = term.clone();
     let term_browse = term;
 
-    let trigger = if exists_in_anki {
+    let trigger = if let Some(target) = overwrite_target {
+        let label = format!("Overwrite {} in Anki", target.term);
+        Button::new(btn_id)
+            .primary()
+            .xsmall()
+            .icon(Icon::new(IconName::RefreshCw))
+            .label(label)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.overwrite_draft_in_anki(id, target.clone(), window, cx);
+            }))
+    } else if exists_in_anki {
         Button::new(btn_id)
             .success()
             .xsmall()
@@ -277,6 +289,7 @@ pub fn render_drafts_tab(view: &AnkiView, window: &Window, cx: &mut Context<Anki
             id,
             draft.term.clone(),
             exists_in_anki,
+            None,
             "draft-card-act",
             cx,
         );

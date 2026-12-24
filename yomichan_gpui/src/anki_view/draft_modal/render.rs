@@ -1,596 +1,40 @@
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, Context, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage as _, Subscription, WeakEntity, Window,
+    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _,
     assets::IconName,
     component::{
         ActiveTheme, ColorName, Icon, Sizable,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        hover_card::HoverCard,
+        input::Textarea,
         scroll::ScrollableElement,
         tag::Tag,
         v_flex,
     },
     div, img,
     prelude::FluentBuilder as _,
-    px, rgba,
+    px,
 };
-use parking_lot::Mutex;
+
 use rapidhash::HashSetExt as _;
-use yomichan_rs::TermDictionaryEntry;
 
 use crate::FastHashSet;
-use crate::css::DomNode;
-use crate::drafts::{DraftMediaKind, DraftNote, DraftRevision, format_relative_time};
+use crate::audio_picker::{
+    TermAudioSourcesState, render_term_audio_sources_menu, term_audio_button_icon,
+};
+use crate::drafts::{DraftNote, DraftRevision, format_relative_time};
 use crate::glossary::{
     OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry, render_styled_glossary_entry,
 };
-use crate::lookup_view::badges::dictionary_tag;
-use crate::service::{StylesheetMap, parse_outcome_doms};
-use crate::toast::push_toast;
+use crate::lookup_view::badges::{dictionary_tag, inflection_tag};
 
-use gpui_kit::component::notification::Notification;
-
-use super::drafts_tab::render_draft_action_control;
-use super::{AnkiView, AnkiViewEvent};
-
-/// State for the interactive Anki Card Mockup modal in [`AnkiView`].
-pub(crate) struct DraftModalState {
-    pub draft_id: i64,
-    pub is_deleted: bool,
-    pub term_input: gpui_kit::Entity<InputState>,
-    pub sentence_input: gpui_kit::Entity<TextareaState>,
-    pub parsed_entry: Option<TermDictionaryEntry>,
-    pub parsed_doms: Option<Arc<Vec<Vec<Vec<Vec<DomNode>>>>>>,
-    pub stylesheets: Arc<StylesheetMap>,
-    pub expanded_details: FastHashSet<String>,
-    pub preview_image_path: Option<PathBuf>,
-    pub preview_audio_path: Option<PathBuf>,
-    pub revisions: Vec<DraftRevision>,
-    pub history_open: bool,
-    pub viewing_revision_id: Option<i64>,
-    pub revision_image_path: Option<PathBuf>,
-    pub revision_audio_path: Option<PathBuf>,
-    pub session_snapshot_taken: bool,
-    pub suppress_autosave: bool,
-    pub last_known_term: String,
-    pub last_known_sentence: Option<String>,
-    pub pending_external_sync: bool,
-    pub focus_handle: FocusHandle,
-    pub is_playing_audio: bool,
-    audio_child: Arc<Mutex<Option<Child>>>,
-    _subs: Vec<Subscription>,
-}
-
-impl DraftModalState {
-    pub(crate) fn stop_audio(&self) {
-        let mut guard = self.audio_child.lock();
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for DraftModalState {
-    fn drop(&mut self) {
-        self.stop_audio();
-    }
-}
-
-impl AnkiView {
-    pub(crate) fn open_draft_modal(
-        &mut self,
-        id: i64,
-        is_deleted: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_draft_modal(cx);
-
-        let draft_opt = if is_deleted {
-            self.deleted_drafts.iter().find(|d| d.id == id).cloned()
-        } else {
-            self.drafts.iter().find(|d| d.id == id).cloned()
-        };
-        let Some(draft) = draft_opt else {
-            return;
-        };
-
-        let term_val = draft.term.clone();
-        let term_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("Word…");
-            st.set_value(term_val, window, cx);
-            st
-        });
-
-        let sentence_val = draft.sentence.clone().unwrap_or_default();
-        let sentence_input = cx.new(|cx| {
-            let mut st = TextareaState::new(window, cx)
-                .soft_wrap(true)
-                .auto_grow(3, 6)
-                .placeholder("Sentence…");
-            st.set_value(sentence_val, window, cx);
-            st
-        });
-
-        let subs = if is_deleted {
-            Vec::new()
-        } else {
-            let term_sub = cx.subscribe(&term_input, |this, state, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    if this.modal.as_ref().is_some_and(|m| m.suppress_autosave) {
-                        return;
-                    }
-                    let updated_term = state.read(cx).value().to_string();
-                    this.auto_save_modal(cx);
-                    this.check_single_draft_duplicate(updated_term, cx);
-                }
-            });
-            let sentence_sub = cx.subscribe(&sentence_input, |this, _, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    if this.modal.as_ref().is_some_and(|m| m.suppress_autosave) {
-                        return;
-                    }
-                    this.auto_save_modal(cx);
-                }
-            });
-            vec![term_sub, sentence_sub]
-        };
-
-        let parsed_entry = draft
-            .serialized_entry_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<TermDictionaryEntry>(raw).ok());
-        let parsed_doms = parsed_entry
-            .as_ref()
-            .map(|entry| parse_outcome_doms(std::slice::from_ref(entry)));
-        let stylesheets = self.ycd.load_compiled_stylesheets();
-        let preview_image_path = self
-            .drafts_db
-            .materialize_media_file(id, DraftMediaKind::Image, draft.image_path.as_deref())
-            .ok()
-            .flatten();
-        let preview_audio_path = self
-            .drafts_db
-            .materialize_media_file(id, DraftMediaKind::Audio, draft.audio_path.as_deref())
-            .ok()
-            .flatten();
-        let revisions = self.drafts_db.list_revisions(id).unwrap_or_default();
-
-        let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle, cx);
-
-        let initial_term = draft.term.clone();
-        let initial_sentence = draft.sentence.clone();
-
-        self.modal = Some(DraftModalState {
-            draft_id: id,
-            is_deleted,
-            term_input,
-            sentence_input,
-            parsed_entry,
-            parsed_doms,
-            stylesheets,
-            expanded_details: FastHashSet::new(),
-            preview_image_path,
-            preview_audio_path,
-            revisions,
-            history_open: false,
-            viewing_revision_id: None,
-            revision_image_path: None,
-            revision_audio_path: None,
-            session_snapshot_taken: false,
-            suppress_autosave: false,
-            last_known_term: initial_term.clone(),
-            last_known_sentence: initial_sentence,
-            pending_external_sync: false,
-            focus_handle,
-            is_playing_audio: false,
-            audio_child: Arc::new(Mutex::new(None)),
-            _subs: subs,
-        });
-
-        if !is_deleted {
-            // Always perform a single-note duplicate check when opening a saved note.
-            self.check_single_draft_duplicate(initial_term, cx);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn sync_open_modal_after_reload(&mut self) {
-        let Some(modal) = self.modal.as_mut() else {
-            return;
-        };
-        let draft_opt = if modal.is_deleted {
-            self.deleted_drafts.iter().find(|d| d.id == modal.draft_id)
-        } else {
-            self.drafts.iter().find(|d| d.id == modal.draft_id)
-        };
-        let Some(draft) = draft_opt else {
-            modal.stop_audio();
-            modal.is_playing_audio = false;
-            self.modal = None;
-            return;
-        };
-
-        modal.revisions = self.drafts_db.list_revisions(draft.id).unwrap_or_default();
-        modal.preview_image_path = self
-            .drafts_db
-            .materialize_media_file(draft.id, DraftMediaKind::Image, draft.image_path.as_deref())
-            .ok()
-            .flatten();
-        modal.preview_audio_path = self
-            .drafts_db
-            .materialize_media_file(draft.id, DraftMediaKind::Audio, draft.audio_path.as_deref())
-            .ok()
-            .flatten();
-
-        if draft.term != modal.last_known_term || draft.sentence != modal.last_known_sentence {
-            modal.last_known_term = draft.term.clone();
-            modal.last_known_sentence = draft.sentence.clone();
-            modal.pending_external_sync = true;
-            modal.session_snapshot_taken = false;
-        }
-        if let Some(rid) = modal.viewing_revision_id {
-            if !modal.revisions.iter().any(|r| r.id == rid) {
-                modal.viewing_revision_id = None;
-                modal.revision_image_path = None;
-                modal.revision_audio_path = None;
-            }
-        }
-    }
-
-    pub(crate) fn flush_pending_external_modal_sync(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(modal) = self.modal.as_mut() else {
-            return;
-        };
-        if !modal.pending_external_sync {
-            return;
-        }
-        modal.pending_external_sync = false;
-        modal.suppress_autosave = true;
-        let term = modal.last_known_term.clone();
-        let sentence = modal.last_known_sentence.clone().unwrap_or_default();
-        let term_input = modal.term_input.clone();
-        let sentence_input = modal.sentence_input.clone();
-        term_input.update(cx, |st, cx| st.set_value(term, window, cx));
-        sentence_input.update(cx, |st, cx| st.set_value(sentence, window, cx));
-        if let Some(modal) = self.modal.as_mut() {
-            modal.suppress_autosave = false;
-        }
-    }
-
-    pub(crate) fn auto_save_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = &self.modal else {
-            return;
-        };
-        if modal.is_deleted
-            || modal.suppress_autosave
-            || modal.viewing_revision_id.is_some()
-            || modal.pending_external_sync
-        {
-            return;
-        }
-        let draft_id = modal.draft_id;
-        let record_history = !modal.session_snapshot_taken;
-        let new_term = modal.term_input.read(cx).value().to_string();
-        let new_sentence_raw = modal.sentence_input.read(cx).value().to_string();
-        let new_sentence = (!new_sentence_raw.trim().is_empty())
-            .then(|| new_sentence_raw.trim().to_string());
-
-        let Some(draft) = self.drafts.iter_mut().find(|d| d.id == draft_id) else {
-            return;
-        };
-        if draft.term == new_term && draft.sentence == new_sentence {
-            return;
-        }
-
-        match self.drafts_db.update_term_and_sentence_with_history(
-            draft_id,
-            &new_term,
-            new_sentence.as_deref(),
-            record_history,
-        ) {
-            Ok(changed) => {
-                if !changed {
-                    return;
-                }
-            }
-            Err(err) => {
-                tracing::warn!("Failed to auto-save draft {draft_id}: {err}");
-                return;
-            }
-        }
-
-        draft.term = new_term.clone();
-        draft.sentence = new_sentence.clone();
-        if let Some(modal) = self.modal.as_mut() {
-            modal.last_known_term = new_term;
-            modal.last_known_sentence = new_sentence;
-            if record_history {
-                modal.session_snapshot_taken = true;
-                modal.revisions = self.drafts_db.list_revisions(draft_id).unwrap_or_default();
-                draft.revision_count = modal.revisions.len();
-            }
-        }
-        cx.emit(AnkiViewEvent::DraftsChanged);
-        cx.notify();
-    }
-
-    pub(crate) fn close_draft_modal(&mut self, cx: &mut Context<Self>) {
-        if self.modal.is_none() {
-            return;
-        }
-        self.auto_save_modal(cx);
-        if let Some(modal) = self.modal.take() {
-            modal.stop_audio();
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_modal_history(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.modal.as_mut() else {
-            return;
-        };
-        modal.history_open = !modal.history_open;
-        if !modal.history_open && modal.viewing_revision_id.is_some() {
-            modal.stop_audio();
-            modal.is_playing_audio = false;
-            modal.viewing_revision_id = None;
-            modal.revision_image_path = None;
-            modal.revision_audio_path = None;
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn select_modal_revision(&mut self, rev_id: Option<i64>, cx: &mut Context<Self>) {
-        let Some(modal) = self.modal.as_mut() else {
-            return;
-        };
-        modal.stop_audio();
-        modal.is_playing_audio = false;
-        modal.viewing_revision_id = rev_id;
-
-        if let Some(rid) = rev_id {
-            if let Some(rev) = modal.revisions.iter().find(|r| r.id == rid) {
-                modal.revision_image_path = rev
-                    .image_blob_id
-                    .and_then(|bid| {
-                        self.drafts_db
-                            .materialize_blob_file(bid, DraftMediaKind::Image)
-                            .ok()
-                            .flatten()
-                    })
-                    .or_else(|| {
-                        rev.image_path
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
-                            .map(PathBuf::from)
-                    });
-                modal.revision_audio_path = rev
-                    .audio_blob_id
-                    .and_then(|bid| {
-                        self.drafts_db
-                            .materialize_blob_file(bid, DraftMediaKind::Audio)
-                            .ok()
-                            .flatten()
-                    })
-                    .or_else(|| {
-                        rev.audio_path
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
-                            .map(PathBuf::from)
-                    });
-            } else {
-                modal.viewing_revision_id = None;
-                modal.revision_image_path = None;
-                modal.revision_audio_path = None;
-            }
-        } else {
-            modal.revision_image_path = None;
-            modal.revision_audio_path = None;
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn restore_modal_revision(
-        &mut self,
-        rev_id: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((draft_id, is_deleted)) = self.modal.as_ref().map(|m| (m.draft_id, m.is_deleted))
-        else {
-            return;
-        };
-        if is_deleted {
-            return;
-        }
-
-        if let Some(modal) = self.modal.as_mut() {
-            modal.stop_audio();
-            modal.is_playing_audio = false;
-        }
-
-        match self.drafts_db.restore_revision(draft_id, rev_id) {
-            Ok(Some(restored)) => {
-                self.reload_drafts();
-                let restored_term = restored.term.clone();
-                let restored_sentence = restored.sentence.clone().unwrap_or_default();
-
-                if let Some(modal) = self.modal.as_mut() {
-                    modal.suppress_autosave = true;
-                    modal.pending_external_sync = false;
-                    modal.viewing_revision_id = None;
-                    modal.revision_image_path = None;
-                    modal.revision_audio_path = None;
-                    modal.session_snapshot_taken = false;
-                    modal.last_known_term = restored_term.clone();
-                    modal.last_known_sentence = restored.sentence.clone();
-                    modal.revisions = self.drafts_db.list_revisions(draft_id).unwrap_or_default();
-                    modal.preview_image_path = self
-                        .drafts_db
-                        .materialize_media_file(
-                            draft_id,
-                            DraftMediaKind::Image,
-                            restored.image_path.as_deref(),
-                        )
-                        .ok()
-                        .flatten();
-                    modal.preview_audio_path = self
-                        .drafts_db
-                        .materialize_media_file(
-                            draft_id,
-                            DraftMediaKind::Audio,
-                            restored.audio_path.as_deref(),
-                        )
-                        .ok()
-                        .flatten();
-                    modal.parsed_entry = restored
-                        .serialized_entry_json
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<TermDictionaryEntry>(raw).ok());
-                    modal.parsed_doms = modal
-                        .parsed_entry
-                        .as_ref()
-                        .map(|entry| parse_outcome_doms(std::slice::from_ref(entry)));
-                    let term_input = modal.term_input.clone();
-                    let sentence_input = modal.sentence_input.clone();
-                    term_input.update(cx, |st, cx| {
-                        st.set_value(restored_term.clone(), window, cx)
-                    });
-                    sentence_input.update(cx, |st, cx| {
-                        st.set_value(restored_sentence, window, cx)
-                    });
-                    if let Some(modal) = self.modal.as_mut() {
-                        modal.suppress_autosave = false;
-                    }
-                }
-
-                self.check_single_draft_duplicate(restored_term, cx);
-                push_toast(
-                    window,
-                    cx,
-                    Notification::success("Restored previous version."),
-                );
-                cx.emit(AnkiViewEvent::DraftsChanged);
-                cx.notify();
-            }
-            Ok(None) => {
-                push_toast(
-                    window,
-                    cx,
-                    Notification::warning("Version is no longer available."),
-                );
-            }
-            Err(err) => {
-                push_toast(
-                    window,
-                    cx,
-                    Notification::error(format!("Failed to restore version: {err}")),
-                );
-            }
-        }
-    }
-
-    pub(crate) fn toggle_modal_audio(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(modal) = self.modal.as_mut() else {
-            return;
-        };
-        if modal.is_playing_audio {
-            modal.stop_audio();
-            modal.is_playing_audio = false;
-            cx.notify();
-            return;
-        }
-
-        modal.stop_audio();
-
-        #[cfg(target_os = "macos")]
-        let spawn_res = Command::new("afplay")
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-
-        #[cfg(not(target_os = "macos"))]
-        let spawn_res = Command::new("ffplay")
-            .args(["-nodisp", "-autoexit", "-loglevel", "quiet", &path])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-
-        let Ok(child) = spawn_res else {
-            return;
-        };
-
-        let child_slot = modal.audio_child.clone();
-        *child_slot.lock() = Some(child);
-        modal.is_playing_audio = true;
-        let target_id = modal.draft_id;
-        cx.notify();
-
-        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mut cx = cx.clone();
-            async move {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(80))
-                        .await;
-                    let finished = {
-                        let mut guard = child_slot.lock();
-                        match guard.as_mut() {
-                            Some(child) => match child.try_wait() {
-                                Ok(Some(_)) | Err(_) => {
-                                    *guard = None;
-                                    true
-                                }
-                                Ok(None) => false,
-                            },
-                            None => true,
-                        }
-                    };
-                    if finished {
-                        let _ = this.update(&mut cx, |this, cx| {
-                            if let Some(modal) = this.modal.as_mut() {
-                                if modal.draft_id == target_id && modal.is_playing_audio {
-                                    modal.is_playing_audio = false;
-                                    cx.notify();
-                                }
-                            }
-                        });
-                        break;
-                    }
-                }
-            }
-        })
-        .detach();
-    }
-
-    pub(crate) fn toggle_modal_detail(&mut self, key: String, cx: &mut Context<Self>) {
-        if let Some(modal) = self.modal.as_mut() {
-            if !modal.expanded_details.insert(key.clone()) {
-                modal.expanded_details.remove(&key);
-            }
-            cx.notify();
-        }
-    }
-}
+use super::super::AnkiView;
+use super::super::drafts_tab::render_draft_action_control;
 
 enum RevisionCompareTarget<'a> {
     Draft(&'a DraftNote),
@@ -668,7 +112,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
     let display_term = match viewing_rev {
         Some(rev) => rev.term.clone(),
         None if modal.is_deleted => draft.term.clone(),
-        None => modal.term_input.read(cx).value().to_string(),
+        None => modal.term_search.read(cx).value(cx),
     };
     let display_reading = viewing_rev
         .map(|r| r.reading.as_str())
@@ -746,6 +190,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
             draft.id,
             display_term.clone(),
             exists_in_anki,
+            modal.overwrite_target.clone(),
             "draft-modal-act",
             cx,
         ));
@@ -878,32 +323,125 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
     } else {
         div()
             .w(term_width)
-            .child(
-                Input::new(&modal.term_input)
-                    .large()
-                    .text_xl()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-            )
+            .child(modal.term_search.clone())
             .into_any_element()
     };
 
+    let term_audio_control = (!display_term.trim().is_empty()).then(|| {
+        let draft_id = draft.id;
+        let term_audio_trigger = Button::new(ElementId::Name(
+            format!("draft-modal-term-audio-btn-{draft_id}").into(),
+        ))
+        .outline()
+        .small()
+        .icon(term_audio_button_icon(modal.term_audio_state, cx))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_modal_term_audio(window, cx);
+        }));
+
+        let entity_for_menu = cx.entity().clone();
+        let current_query = (
+            display_term.trim().to_string(),
+            display_reading.trim().to_string(),
+        );
+        div().pt_1p5().child(
+            HoverCard::new(ElementId::Name(
+                format!("draft-modal-term-audio-hover-{draft_id}").into(),
+            ))
+            .anchor(gpui_kit::Anchor::TopLeft)
+            .open_delay(Duration::from_millis(120))
+            .close_delay(Duration::from_millis(240))
+            .p_1()
+            .trigger(term_audio_trigger)
+            .content(move |_, window, cx| {
+                let (sources_state, selected_url) = match entity_for_menu.read(cx).modal.as_ref() {
+                    Some(m) => {
+                        let st = if m.term_audio_query.as_ref() == Some(&current_query) {
+                            m.term_audio_sources.clone()
+                        } else {
+                            TermAudioSourcesState::NotLoaded
+                        };
+                        (st, m.selected_term_audio_url.clone())
+                    }
+                    None => (TermAudioSourcesState::NotLoaded, None),
+                };
+                let entity_to_load = entity_for_menu.clone();
+                let entity_for_query = entity_for_menu.clone();
+                let entity_for_click = entity_for_menu.clone();
+                render_term_audio_sources_menu(
+                    format!("draft-modal-term-audio-{draft_id}"),
+                    sources_state,
+                    selected_url,
+                    move |window, cx| {
+                        entity_to_load.update(cx, |this, cx| {
+                            this.load_modal_term_audio_sources(window, cx);
+                        });
+                    },
+                    move |src, window, cx| {
+                        entity_for_query.update(cx, |this, cx| {
+                            this.query_modal_term_audio_source(src, window, cx);
+                        });
+                    },
+                    move |cand, window, cx| {
+                        entity_for_click.update(cx, |this, cx| {
+                            this.select_modal_term_audio_candidate(cand, window, cx);
+                        });
+                    },
+                    window,
+                    cx,
+                )
+            }),
+        )
+    });
+
     let word_card = h_flex()
         .w_full()
-        .items_center()
+        .items_start()
         .gap_2()
         .child(word_field)
         .when(show_reading, |el| {
             el.child(
-                Tag::secondary()
-                    .small()
-                    .child(SharedString::from(display_reading.to_string())),
+                div()
+                    .pt_2()
+                    .child(
+                        Tag::secondary()
+                            .small()
+                            .child(SharedString::from(display_reading.to_string())),
+                    ),
             )
-        });
+        })
+        .when_some(term_audio_control, |el, ctrl| el.child(ctrl));
+
+    let deinflections_row = modal.parsed_entry.as_ref().and_then(|entry| {
+        let mut seen = FastHashSet::new();
+        let chains: Vec<String> = entry
+            .inflection_rule_chain_candidates
+            .iter()
+            .filter(|cand| !cand.inflection_rules.is_empty())
+            .map(|cand| {
+                cand.inflection_rules
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            })
+            .filter(|chain| !chain.is_empty() && seen.insert(chain.clone()))
+            .collect();
+        if chains.is_empty() {
+            None
+        } else {
+            let mut row = h_flex().w_full().flex_wrap().items_center().gap_1();
+            for chain in chains {
+                row = row.child(inflection_tag(&chain));
+            }
+            Some(row)
+        }
+    });
 
     let mut media_sentence_row = h_flex().w_full().items_start().gap_3();
 
     if let Some(img_path) = image_path.clone() {
-        let mut img_box = div()
+        let img_box = div()
             .relative()
             .w(px(240.0))
             .h(px(144.0))
@@ -919,68 +457,43 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
                     .object_fit(ObjectFit::Contain),
             );
 
-        if let Some(audio) = audio_path.clone() {
-            img_box = img_box.child(
-                div()
-                    .id("draft-modal-audio-overlay")
-                    .absolute()
-                    .top_2()
-                    .left_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .bg(rgba(0x0f1117cc))
-                    .border_1()
-                    .border_color(rgba(0xffffff33))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0x0f1117f0)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_modal_audio(audio.clone(), cx);
-                    }))
-                    .child(
-                        Icon::new(if is_playing {
-                            IconName::Square
-                        } else {
-                            IconName::Play
-                        })
-                        .small()
-                        .text_color(gpui_kit::rgb(0xfafafa)),
-                    ),
-            );
-        }
-
         media_sentence_row = media_sentence_row.child(img_box);
     }
 
-    let mut sentence_col = v_flex().flex_1().min_w(px(0.0)).gap_1p5();
-    if image_path.is_none() {
-        if let Some(audio) = audio_path {
-            sentence_col = sentence_col.child(
-                h_flex().child(
-                    Button::new("draft-modal-audio-btn")
-                        .outline()
-                        .xsmall()
-                        .icon(Icon::new(if is_playing {
-                            IconName::Square
-                        } else {
-                            IconName::Play
-                        }))
-                        .label(if is_playing { "Stop Audio" } else { "Play Audio" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_modal_audio(audio.clone(), cx);
-                        })),
-                ),
-            );
-        }
+    let mut sentence_header = h_flex().items_center().gap_1p5();
+    if let Some(audio) = audio_path {
+        sentence_header = sentence_header.child(
+            Button::new("draft-modal-audio-btn")
+                .outline()
+                .xsmall()
+                .icon(if is_playing {
+                    Icon::new(IconName::Square).text_color(primary)
+                } else {
+                    Icon::new(IconName::Play).text_color(muted)
+                })
+                .tooltip(if is_playing {
+                    "Stop sentence audio"
+                } else {
+                    "Play sentence audio"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_modal_audio(audio.clone(), cx);
+                })),
+        );
     }
-    sentence_col = sentence_col
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child("Sentence"),
-        )
+    sentence_header = sentence_header.child(
+        div()
+            .text_xs()
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(muted)
+            .child("Sentence"),
+    );
+
+    let sentence_col = v_flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap_1p5()
+        .child(sentence_header)
         .child(if read_only {
             let is_empty = display_sentence.trim().is_empty();
             div()
@@ -1144,6 +657,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         .gap_3()
         .when_some(preview_banner, |col, banner| col.child(banner))
         .child(word_card)
+        .when_some(deinflections_row, |col, row| col.child(row))
         .child(media_sentence_row)
         .child(def_card)
         .child(tags_section)

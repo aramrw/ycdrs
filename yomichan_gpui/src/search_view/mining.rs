@@ -137,6 +137,13 @@ impl SearchView {
                                         &profile_for_bg,
                                     ) {
                                         Ok(id) => {
+                                            crate::term_audio::spawn_prefetch_draft_term_audio(
+                                                &ycd,
+                                                &drafts,
+                                                id,
+                                                primary_for_bg.clone(),
+                                                primary_reading_bg.clone(),
+                                            );
                                             if let Some(ref tracker) = last_mined {
                                                 tracker.set_draft(id, &profile_for_bg);
                                             }
@@ -219,6 +226,13 @@ impl SearchView {
                                             &profile_for_bg,
                                         ) {
                                             Ok(id) => {
+                                                crate::term_audio::spawn_prefetch_draft_term_audio(
+                                                    &ycd,
+                                                    &drafts,
+                                                    id,
+                                                    primary_for_bg.clone(),
+                                                    primary_reading_bg.clone(),
+                                                );
                                                 if let Some(ref tracker) = last_mined {
                                                     tracker.set_draft(id, &profile_for_bg);
                                                 }
@@ -298,6 +312,13 @@ impl SearchView {
                                                     &profile_for_bg,
                                                 ) {
                                                     Ok(id) => {
+                                                        crate::term_audio::spawn_prefetch_draft_term_audio(
+                                                            &ycd,
+                                                            &drafts,
+                                                            id,
+                                                            primary_for_bg.clone(),
+                                                            primary_reading_bg.clone(),
+                                                        );
                                                         if let Some(ref tracker) = last_mined {
                                                             tracker.set_draft(id, &profile_for_bg);
                                                         }

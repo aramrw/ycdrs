@@ -7,7 +7,9 @@ pub type FastHashMap<K, V> = rapidhash::RapidHashMap<K, V>;
 pub type FastHashSet<T> = rapidhash::RapidHashSet<T>;
 
 pub mod anki_cache;
+pub mod anki_term_search;
 pub mod anki_view;
+pub(crate) mod audio_picker;
 pub mod css;
 pub mod dictionaries_view;
 pub mod drafts;
@@ -31,6 +33,10 @@ pub mod ui_config;
 pub use anki_cache::{
     AnkiCacheScope, SessionMineKind, SessionTermActivity, SharedAnkiTermCache,
     SharedSessionMinedTerms, active_anki_cache_scope, default_anki_cache_path,
+};
+pub use anki_term_search::{
+    AnkiNoteMatch, AnkiNoteSearchFn, AnkiTermInputStyle, AnkiTermSearchEvent, AnkiTermSearchInput,
+    ipc_anki_search_fn, yomichan_anki_search_fn,
 };
 pub use anki_view::{AnkiView, AnkiViewEvent};
 pub use dictionaries_view::{DictionariesView, DictionariesViewEvent};
