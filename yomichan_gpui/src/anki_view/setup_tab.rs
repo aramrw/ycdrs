@@ -16,7 +16,7 @@ use yomichan_rs::settings::core::AnkiField;
 
 use super::{AnkiView, connection_indicator};
 
-pub const ALL_ANKI_FIELDS: [AnkiField; 8] = [
+pub const ALL_ANKI_FIELDS: [AnkiField; 9] = [
     AnkiField::Term,
     AnkiField::Reading,
     AnkiField::Sentence,
@@ -25,6 +25,7 @@ pub const ALL_ANKI_FIELDS: [AnkiField; 8] = [
     AnkiField::SentenceAudio,
     AnkiField::Image,
     AnkiField::Frequency,
+    AnkiField::Deinflections,
 ];
 
 pub fn anki_field_label(field: Option<AnkiField>) -> &'static str {
@@ -38,6 +39,7 @@ pub fn anki_field_label(field: Option<AnkiField>) -> &'static str {
         Some(AnkiField::SentenceAudio) => "Sentence Audio",
         Some(AnkiField::Image) => "Image",
         Some(AnkiField::Frequency) => "Frequency",
+        Some(AnkiField::Deinflections) => "Deinflections",
     }
 }
 

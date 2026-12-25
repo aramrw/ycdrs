@@ -13,6 +13,7 @@ use rapidhash::HashMapExt as _;
 
 use crate::FastHashMap;
 
+use crate::anki_cache::{SharedAnkiTermCache, SharedSessionMinedTerms, default_anki_cache_path};
 use crate::anki_view::{AnkiView, AnkiViewEvent};
 use crate::dictionaries_view::{DictionariesView, DictionariesViewEvent};
 use crate::drafts::PendingNotesDb;
@@ -22,6 +23,7 @@ use crate::popup_view::{PopupCallbacks, PopupController};
 use crate::search_view::{SearchView, SearchViewEvent};
 use crate::service::SharedYomichan;
 use crate::settings_view::{SettingsView, SettingsViewEvent};
+use crate::ui_actions::SharedUiActionRegistry;
 use crate::ui_config::SharedUiSettings;
 
 use sidebar::render_sidebar;
@@ -76,6 +78,16 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if cx.try_global::<SharedAnkiTermCache>().is_none() {
+            if let Ok(cache) = SharedAnkiTermCache::open(default_anki_cache_path())
+                .or_else(|_| SharedAnkiTermCache::in_memory())
+            {
+                cx.set_global(cache);
+            }
+        }
+        if cx.try_global::<SharedSessionMinedTerms>().is_none() {
+            cx.set_global(SharedSessionMinedTerms::new());
+        }
         let ext_mgr = cx
             .try_global::<SharedExtensionsManager>()
             .cloned()
@@ -230,6 +242,16 @@ impl AppShell {
             v.sync_metadata(cx);
             v.search_immediately(query, window, cx);
         });
+        if let Some(reg) = cx.try_global::<SharedUiActionRegistry>() {
+            let profile = self.ycd.active_profile_name();
+            let language = self
+                .ycd
+                .0
+                .read()
+                .language()
+                .unwrap_or_else(|_| "ja".to_string());
+            reg.broadcast_profile_changed(profile, language);
+        }
         cx.notify();
     }
 
@@ -242,6 +264,22 @@ impl AppShell {
         });
         self.search_view
             .update(cx, |v, cx| v.sync_drafts_and_recheck(cx));
+        if let Some(reg) = cx.try_global::<SharedUiActionRegistry>() {
+            let profile = self.ycd.active_profile_name();
+            let language = self
+                .ycd
+                .0
+                .read()
+                .language()
+                .unwrap_or_else(|_| "ja".to_string());
+            reg.broadcast_profile_changed(profile, language);
+        }
+        cx.notify();
+    }
+
+    /// Refreshes header UI action slots after an extension registers or unregisters actions.
+    pub fn notify_ui_actions_changed(&mut self, cx: &mut Context<Self>) {
+        self.search_view.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -262,6 +300,36 @@ impl AppShell {
             v.sync_from_options();
             cx.notify();
         });
+        if let Some(cache) = cx.try_global::<SharedAnkiTermCache>().cloned() {
+            let ycd = self.ycd.clone();
+            cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let mut cx = cx.clone();
+                async move {
+                    let synced = cx
+                        .background_executor()
+                        .spawn(async move { cache.sync_active_profile_blocking(&ycd) })
+                        .await
+                        .unwrap_or(false);
+                    if synced {
+                        let _ = this.update(&mut cx, |this, cx| {
+                            this.search_view
+                                .update(cx, |v, cx| v.sync_results_view_caches(cx));
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(reg) = cx.try_global::<SharedUiActionRegistry>() {
+            let profile = self.ycd.active_profile_name();
+            let language = self
+                .ycd
+                .0
+                .read()
+                .language()
+                .unwrap_or_else(|_| "ja".to_string());
+            reg.broadcast_profile_changed(profile, language);
+        }
         cx.notify();
     }
 
@@ -299,6 +367,16 @@ impl AppShell {
             _ => {}
         }
         self.active_page = page;
+        if let Some(reg) = cx.try_global::<SharedUiActionRegistry>() {
+            let profile = self.ycd.active_profile_name();
+            let language = self
+                .ycd
+                .0
+                .read()
+                .language()
+                .unwrap_or_else(|_| "ja".to_string());
+            reg.broadcast_profile_changed(profile, language);
+        }
         cx.notify();
     }
 }

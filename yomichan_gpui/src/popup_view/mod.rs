@@ -1,0 +1,571 @@
+mod controller;
+mod mining;
+
+pub use controller::{PopupController, popup_bounds_for_anchor, popup_bounds_for_anchor_below};
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, AsyncApp, ClickEvent, Context,
+    Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement as _,
+    Styled, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme, Colorize as _, Icon, Sizable,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+        tag::Tag,
+        v_flex,
+    },
+    div, px,
+};
+use rapidhash::HashSetExt as _;
+use yomichan_ipc::{PopupAnchor, SLOT_POPUP_HEADER, UiActionContext};
+use yomichan_rs::TermDictionaryEntry;
+
+use crate::FastHashSet;
+
+use crate::anki_cache::{
+    SharedAnkiTermCache, SharedSessionMinedTerms, active_anki_cache_scope,
+};
+use crate::drafts::PendingNotesDb;
+use crate::lookup_view::{LookupResultsEvent, LookupResultsView, MineMode, session_mined_accent_color};
+use crate::service::{LookupOutcome, SharedYomichan, lookup_text};
+use crate::ui_actions::{SharedUiActionRegistry, format_definition_hint, resolve_icon_name};
+use crate::ui_config::SharedUiSettings;
+
+
+/// Default floating dictionary popup width in logical pixels.
+pub const DEFAULT_POPUP_WIDTH: f32 = 680.0;
+/// Default floating dictionary popup height in logical pixels.
+pub const DEFAULT_POPUP_HEIGHT: f32 = 380.0;
+
+/// Optional callback invoked when a user clicks an Anki mine button inside [`DictionaryPopupView`].
+pub type MineEntryInterceptor = Rc<
+    dyn Fn(usize, TermDictionaryEntry, Option<String>, MineMode, &mut Window, &mut App),
+>;
+
+/// Host integration hooks for [`DictionaryPopupView`] and [`PopupController`].
+#[derive(Clone, Default)]
+pub struct PopupCallbacks {
+    /// When set, renders an `"Open App"` button in the popup header and invokes this
+    /// callback with the currently displayed query.
+    pub on_open_search: Option<Rc<dyn Fn(String, &mut App)>>,
+    /// Invoked on the UI thread after a note is saved into [`PendingNotesDb`] from the popup.
+    pub on_drafts_changed: Option<Rc<dyn Fn(&mut App)>>,
+    /// Optional custom mining interceptor (e.g. to attach media clips or open a trim modal).
+    /// When `None`, the popup mines directly using [`SharedYomichan`], [`PendingNotesDb`],
+    /// and [`SharedUiSettings`].
+    pub on_mine_entry: Option<MineEntryInterceptor>,
+    /// Optional callback invoked (deferred on `App`) when the popup is dismissed via Escape.
+    pub on_dismiss: Option<Rc<dyn Fn(&mut App)>>,
+}
+
+/// Reusable floating GPUI dictionary popup window view.
+///
+/// Renders [`LookupResultsView`] with hover/click auto-pinning, recursive cross-reference lookups,
+/// Anki existing-card indicators, and configurable mining/open-app callbacks.
+pub struct DictionaryPopupView {
+    pub(super) ycd: SharedYomichan,
+    pub(super) drafts: PendingNotesDb,
+    pub(super) ui_settings: SharedUiSettings,
+    pub(super) callbacks: PopupCallbacks,
+    pub(super) results_view: Entity<LookupResultsView>,
+    focus_handle: FocusHandle,
+    pinned: bool,
+    anki_check_gen: u64,
+    feedback_banner: Option<(String, bool, u32)>,
+    feedback_gen: u64,
+    active_flag: Option<Arc<AtomicBool>>,
+    _sub: gpui_kit::Subscription,
+}
+
+impl DictionaryPopupView {
+    pub fn new(
+        ycd: SharedYomichan,
+        drafts: PendingNotesDb,
+        ui_settings: SharedUiSettings,
+        callbacks: PopupCallbacks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let queue_default = ui_settings.queue_notes_by_default();
+        let stylesheets = ycd.load_compiled_stylesheets();
+        let results_view = cx.new(|cx| {
+            let mut v = LookupResultsView::new_with_stylesheets(stylesheets, window, cx);
+            v.set_queue_notes_by_default(queue_default, cx);
+            v
+        });
+
+        let sub = cx.subscribe_in(&results_view, window, |this, _, ev, window, cx| match ev {
+            LookupResultsEvent::RecursiveLookup(query) => {
+                let ycd = this.ycd.clone();
+                let q = query.clone();
+                cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let mut cx = cx.clone();
+                    async move {
+                        if let Ok(outcome) = cx
+                            .background_executor()
+                            .spawn(async move { lookup_text(&ycd, &q) })
+                            .await
+                        {
+                            let _ = this.update(&mut cx, |this, cx| {
+                                this.check_anki_for_outcome(&outcome, cx);
+                                let active_profile = this.ycd.active_profile_name();
+                                let drafted = this.drafts.drafted_terms_for_profile(&active_profile);
+                                let cached_anki = cx
+                                    .try_global::<SharedAnkiTermCache>()
+                                    .map(|c| c.terms_for_active_profile(&this.ycd));
+                                let session_mined = cx
+                                    .try_global::<SharedSessionMinedTerms>()
+                                    .map(|s| s.snapshot_for_profile(&active_profile));
+                                this.results_view.update(cx, |v, cx| {
+                                    v.push_recursive_result(outcome, cx);
+                                    v.set_drafted_terms(drafted, cx);
+                                    if let Some(anki_terms) = cached_anki {
+                                        v.set_existing_anki_terms(anki_terms, cx);
+                                    }
+                                    if let Some(session) = session_mined {
+                                        v.set_session_mined(session, cx);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            LookupResultsEvent::MineEntry {
+                entry_idx,
+                entry,
+                sentence,
+                mode,
+            } => {
+                if let Some(interceptor) = this.callbacks.on_mine_entry.clone() {
+                    interceptor(
+                        *entry_idx,
+                        entry.clone(),
+                        sentence.clone(),
+                        *mode,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                this.mine_entry(*entry_idx, entry.clone(), sentence.clone(), *mode, cx);
+            }
+            LookupResultsEvent::OpenInAnki { term } => {
+                let ycd = this.ycd.clone();
+                let term = term.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = ycd.0.read().anki().gui_browse_term(&term);
+                    })
+                    .detach();
+            }
+        });
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if let Some(flag) = &this.active_flag {
+                flag.store(active, Ordering::Relaxed);
+            }
+            if active && window.focused(cx).is_none() {
+                window.focus(&this.focus_handle, cx);
+            }
+        })
+        .detach();
+
+        Self {
+            ycd,
+            drafts,
+            ui_settings,
+            callbacks,
+            results_view,
+            focus_handle,
+            pinned: false,
+            anki_check_gen: 0,
+            feedback_banner: None,
+            feedback_gen: 0,
+            active_flag: None,
+            _sub: sub,
+        }
+    }
+
+    pub(super) fn show_feedback_banner(
+        &mut self,
+        text: String,
+        is_error: bool,
+        session_count: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.feedback_banner = Some((text, is_error, session_count));
+        self.feedback_gen = self.feedback_gen.wrapping_add(1);
+        let gen = self.feedback_gen;
+        cx.notify();
+
+        cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1800))
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.feedback_gen == gen && this.feedback_banner.is_some() {
+                        this.feedback_banner = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_result(
+        &mut self,
+        outcome: LookupOutcome,
+        sentence: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pinned = false;
+        self.feedback_banner = None;
+        self.feedback_gen = self.feedback_gen.wrapping_add(1);
+        self.check_anki_for_outcome(&outcome, cx);
+        let active_profile = self.ycd.active_profile_name();
+        let drafted = self.drafts.drafted_terms_for_profile(&active_profile);
+        let cached_anki = cx
+            .try_global::<SharedAnkiTermCache>()
+            .map(|c| c.terms_for_active_profile(&self.ycd));
+        let session_mined = cx
+            .try_global::<SharedSessionMinedTerms>()
+            .map(|s| s.snapshot_for_profile(&active_profile));
+        let queue_default = self.ui_settings.queue_notes_by_default();
+        self.results_view.update(cx, |v, cx| {
+            v.set_queue_notes_by_default(queue_default, cx);
+            v.set_root_result(outcome, sentence, cx);
+            v.set_drafted_terms(drafted, cx);
+            if let Some(anki_terms) = cached_anki {
+                v.set_existing_anki_terms(anki_terms, cx);
+            }
+            if let Some(session) = session_mined {
+                v.set_session_mined(session, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn set_anki_status(&self, entry_idx: usize, status: String, cx: &mut App) {
+        self.results_view.update(cx, |v, cx| {
+            v.set_anki_status(entry_idx, status, cx);
+        });
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub fn set_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if self.pinned != pinned {
+            self.pinned = pinned;
+            cx.notify();
+        }
+    }
+
+    pub fn set_active_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.active_flag = Some(flag);
+    }
+
+    pub fn current_snapshot(&self, cx: &App) -> Option<(LookupOutcome, Option<String>, bool)> {
+        let rv = self.results_view.read(cx);
+        let outcome = rv.current()?.clone();
+        let sentence = rv.current_sentence().map(ToOwned::to_owned);
+        Some((outcome, sentence, self.pinned))
+    }
+
+    pub fn current_query(&self, cx: &App) -> Option<String> {
+        self.results_view
+            .read(cx)
+            .current()
+            .and_then(|o| {
+                if !o.matched_text.is_empty() {
+                    Some(o.matched_text.clone())
+                } else if !o.query.is_empty() {
+                    Some(o.query.clone())
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn results_view(&self) -> &Entity<LookupResultsView> {
+        &self.results_view
+    }
+
+    fn check_anki_for_outcome(&mut self, outcome: &LookupOutcome, cx: &mut Context<Self>) {
+        let mut terms = Vec::new();
+        let mut seen = FastHashSet::new();
+        for entry in &outcome.entries {
+            for hw in &entry.headwords {
+                if !hw.term.is_empty() && seen.insert(hw.term.clone()) {
+                    terms.push(hw.term.clone());
+                }
+            }
+        }
+        if terms.is_empty() {
+            return;
+        }
+
+        self.anki_check_gen = self.anki_check_gen.wrapping_add(1);
+        let gen = self.anki_check_gen;
+        let anki = self.ycd.0.read().anki().clone();
+        let scope = active_anki_cache_scope(&self.ycd);
+        let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
+
+        cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let updated: Option<Arc<FastHashSet<String>>> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let Ok(found_std) = anki.find_existing_terms(&terms) else {
+                            return None;
+                        };
+                        let found: FastHashSet<String> = found_std.into_iter().collect();
+                        if let (Some(cache), Some(scope)) = (&anki_cache, &scope) {
+                            cache.reconcile_checked_terms(scope, &terms, &found);
+                            Some(cache.terms_for_scope(scope))
+                        } else {
+                            Some(Arc::new(found))
+                        }
+                    })
+                    .await;
+
+                let Some(found) = updated else {
+                    return;
+                };
+
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.anki_check_gen != gen {
+                        return;
+                    }
+                    this.results_view
+                        .update(cx, |v, cx| v.set_existing_anki_terms(found, cx));
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn render_header(&self, cx: &Context<Self>) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let active_profile = self.ycd.active_profile_name();
+        let open_query = self.current_query(cx).unwrap_or_default();
+
+        let mut header_left = h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child("yomichan_rs"),
+            )
+            .child(
+                Tag::secondary()
+                    .small()
+                    .child(SharedString::from(active_profile)),
+            );
+
+        if self.pinned {
+            header_left = header_left.child(Tag::secondary().small().child("Pinned"));
+        }
+
+        if let Some((ref msg, is_error, count)) = self.feedback_banner {
+            if is_error {
+                header_left =
+                    header_left.child(Tag::danger().small().child(SharedString::from(msg.clone())));
+            } else {
+                let base = session_mined_accent_color(count.max(1), cx.theme().mode.is_dark());
+                let transparent = cx.theme().transparent;
+                header_left = header_left.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(base.mix_oklab(transparent, 0.45))
+                        .bg(base.mix_oklab(transparent, 0.2))
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(base)
+                        .child(SharedString::from(msg.clone())),
+                );
+            }
+        }
+
+        let mut actions = h_flex().items_center().gap_1();
+        if let Some(reg) = cx.try_global::<SharedUiActionRegistry>() {
+            let slot_actions = reg.list(Some(SLOT_POPUP_HEADER));
+            if !slot_actions.is_empty() {
+                let rv = self.results_view.read(cx);
+                let sentence = rv
+                    .current_sentence()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| open_query.clone());
+                let target = (!open_query.is_empty()).then(|| open_query.clone());
+                let definition_hint = rv
+                    .current()
+                    .and_then(|o| o.entries.first())
+                    .and_then(format_definition_hint);
+                let source_lang = self.ycd.0.read().language().ok();
+                let profile = self.ycd.active_profile_name();
+
+                for (idx, action) in slot_actions.into_iter().enumerate() {
+                    let icon =
+                        resolve_icon_name(action.icon.as_deref()).unwrap_or(IconName::Sparkles);
+                    let mut btn = Button::new(("ext-popup-slot-action", idx))
+                        .outline()
+                        .xsmall();
+                    if action.icon.is_some() || action.label.is_none() {
+                        btn = btn.icon(Icon::new(icon));
+                    }
+                    if let Some(label) = action.label.as_deref().filter(|s| !s.is_empty()) {
+                        btn = btn.label(label.to_string());
+                    }
+                    if let Some(tip) = action.tooltip.as_deref().filter(|s| !s.is_empty()) {
+                        btn = btn.tooltip(tip.to_string());
+                    }
+                    let reg_click = reg.clone();
+                    let action_id = action.id.clone();
+                    let text = sentence.clone();
+                    let tgt = target.clone();
+                    let lang = source_lang.clone();
+                    let prof = profile.clone();
+                    let hint = definition_hint.clone();
+                    actions = actions.child(btn.on_click(move |ev: &ClickEvent, window, cx| {
+                        let wb = window.window_bounds().get_bounds();
+                        let pos = ev.position();
+                        let screen_x = f32::from(wb.origin.x + pos.x);
+                        let screen_y = f32::from(wb.origin.y + pos.y);
+                        let anchor = PopupAnchor {
+                            x: screen_x,
+                            top_y: screen_y - 12.0,
+                            bottom_y: screen_y + 12.0,
+                        };
+                        let ctx = UiActionContext {
+                            action_id: action_id.clone(),
+                            slot: SLOT_POPUP_HEADER.to_string(),
+                            text: text.clone(),
+                            target: tgt.clone(),
+                            source_lang: lang.clone(),
+                            profile: Some(prof.clone()),
+                            definition_hint: hint.clone(),
+                            anchor: Some(anchor),
+                            auto_pin: false,
+                        };
+                        let reg_bg = reg_click.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = reg_bg.invoke(ctx);
+                            })
+                            .detach();
+                    }));
+                }
+            }
+        }
+        if let Some(on_open_search) = self.callbacks.on_open_search.clone() {
+            actions = actions.child(
+                Button::new("ext-popup-open-app")
+                    .outline()
+                    .xsmall()
+                    .icon(Icon::new(IconName::ExternalLink))
+                    .label("Open App")
+                    .on_click(move |_, _, cx| {
+                        on_open_search(open_query.clone(), cx);
+                    }),
+            );
+        }
+        actions = actions.child(
+            Button::new("ext-popup-close")
+                .xsmall()
+                .ghost()
+                .label("✕")
+                .on_click(|_, window, _| window.remove_window()),
+        );
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(header_left)
+            .child(actions)
+            .into_any_element()
+    }
+}
+
+impl Render for DictionaryPopupView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = cx.theme().background;
+        let border = cx.theme().border;
+        let header = self.render_header(cx);
+
+        v_flex()
+            .id("ext-popup-root")
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                {
+                    cx.stop_propagation();
+                    window.remove_window();
+                    if let Some(on_dismiss) = this.callbacks.on_dismiss.clone() {
+                        gpui_kit::App::defer(cx, move |cx| on_dismiss(cx));
+                    }
+                }
+            }))
+            .size_full()
+            .min_h(px(0.0))
+            .p_3()
+            .gap_2()
+            .rounded_xl()
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered && !this.pinned {
+                    this.pinned = true;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if !this.pinned {
+                        this.pinned = true;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(header)
+            .child(
+                v_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(self.results_view.clone()),
+            )
+    }
+}

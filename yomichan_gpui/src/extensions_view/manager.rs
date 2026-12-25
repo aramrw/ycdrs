@@ -170,6 +170,7 @@ impl ExternalExtensionsManager {
         match Command::new(&bin)
             .args(&manifest.args)
             .env("YOMICHAN_IPC_ADDR", ipc_addr)
+            .env("YOMICHAN_HOST_PID", std::process::id().to_string())
             .spawn()
         {
             Ok(child) => {
@@ -185,8 +186,7 @@ impl ExternalExtensionsManager {
 
     pub fn stop(&mut self, path: &Path, name: &str) -> String {
         if let Some(mut child) = self.running_procs.remove(path) {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_gracefully(&mut child);
             format!("Stopped '{name}'.")
         } else {
             format!("'{name}' is not running.")
@@ -301,10 +301,30 @@ impl ExternalExtensionsManager {
 
     pub fn stop_all(&mut self) {
         for (_, mut child) in self.running_procs.drain() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child_gracefully(&mut child);
         }
     }
+}
+
+fn terminate_child_gracefully(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid_str = child.id().to_string();
+        if Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            for _ in 0..60 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// App-lifetime shared handle to [`ExternalExtensionsManager`], registered as a GPUI [`Global`]

@@ -1,18 +1,26 @@
 //! Generic compiler from DOM + CSS [`Stylesheet`] to native GPUI elements.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use rapidhash::HashMapExt as _;
 
 use crate::{FastHashMap, FastHashSet};
 
 use gpui_kit::{
-    AnyElement, App, ElementId, FlexDirection, HighlightStyle, InteractiveElement,
-    InteractiveText, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    StrikethroughStyle, Styled, StyledText, TextAlign, UnderlineStyle,
+    AnyElement, App, BorderStyle, Bounds, Corners, DispatchPhase, Edges, Element, ElementId,
+    FlexDirection, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, InteractiveElement, InteractiveText, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, Subscription, TextAlign,
+    TextLayout, UnderlineStyle, Window,
     assets::IconName,
+    base::{
+        SelectableText, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun, Theme,
+    },
     component::{ActiveTheme, Icon, Sizable, h_flex, v_flex},
-    div, px, relative,
+    div, px, relative, transparent_black,
 };
 
 use crate::glossary::{OnGlossaryLinkClick, OnToggleDetail};
@@ -26,6 +34,7 @@ use super::dom::{DomNode, ElementNode};
 use super::parser::{CssThemeVars, PseudoElement, Stylesheet};
 
 struct RenderCtx<'a> {
+    scope: &'a str,
     stylesheet: &'a Stylesheet,
     theme: CssThemeVars,
     expanded_details: &'a FastHashSet<String>,
@@ -34,13 +43,21 @@ struct RenderCtx<'a> {
     cx: &'a App,
     counters: FastHashMap<String, i32>,
     next_id: usize,
+    doc_order: &'a mut u64,
+    selectable: bool,
 }
 
 impl<'a> RenderCtx<'a> {
     fn alloc_id(&mut self, prefix: &str) -> ElementId {
         let id = self.next_id;
         self.next_id += 1;
-        ElementId::Name(format!("{prefix}-{id}").into())
+        ElementId::Name(format!("{}-{prefix}-{id}", self.scope).into())
+    }
+
+    fn next_doc_order(&mut self) -> u64 {
+        let order = *self.doc_order;
+        *self.doc_order = self.doc_order.saturating_add(1);
+        order
     }
 }
 
@@ -64,6 +81,32 @@ pub fn render_styled_dom(
     on_toggle_detail: OnToggleDetail,
     cx: &App,
 ) -> AnyElement {
+    let mut doc_order = 0u64;
+    render_styled_dom_with_order(
+        scope,
+        nodes,
+        stylesheet,
+        expanded_details,
+        on_link_click,
+        on_toggle_detail,
+        &mut doc_order,
+        cx,
+    )
+}
+
+/// Compiles a parsed HTML DOM tree and optional dictionary [`Stylesheet`] into GPUI elements,
+/// assigning monotonic `document_order` values across selectable text spans using `doc_order`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_styled_dom_with_order(
+    scope: &str,
+    nodes: &[DomNode],
+    stylesheet: &Stylesheet,
+    expanded_details: &FastHashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    doc_order: &mut u64,
+    cx: &App,
+) -> AnyElement {
     let t = cx.theme();
     let theme = CssThemeVars {
         foreground: t.foreground,
@@ -76,6 +119,7 @@ pub fn render_styled_dom(
 
     let root_style = ComputedStyle::root(&theme);
     let mut ctx = RenderCtx {
+        scope,
         stylesheet,
         theme,
         expanded_details,
@@ -84,6 +128,8 @@ pub fn render_styled_dom(
         cx,
         counters: FastHashMap::new(),
         next_id: 0,
+        doc_order,
+        selectable: true,
     };
 
     render_children_sequence(scope, nodes, &[], &root_style, false, None, &mut ctx)
@@ -440,6 +486,8 @@ fn render_details_block(
         );
         let m_color = m_style.map(|m| m.color).unwrap_or(s_style.color);
 
+        let prev_selectable = ctx.selectable;
+        ctx.selectable = false;
         let body = render_children_sequence(
             &format!("{key}-sum"),
             &sum_elem.children,
@@ -449,6 +497,7 @@ fn render_details_block(
             sum_elem.lang().or(next_lang),
             ctx,
         );
+        ctx.selectable = prev_selectable;
         (s_style, m_color, body)
     } else {
         let s_style = style.clone();
@@ -968,6 +1017,8 @@ fn flatten_inline_details(
             }
         }
         if s_style.font_size > 0.5 {
+            let prev_selectable = ctx.selectable;
+            ctx.selectable = false;
             btn = btn.child(render_children_sequence(
                 &format!("{key}-sum"),
                 &sum_elem.children,
@@ -977,6 +1028,7 @@ fn flatten_inline_details(
                 sum_elem.lang().or(next_lang),
                 ctx,
             ));
+            ctx.selectable = prev_selectable;
         }
         if let Some(as_style) = after {
             if let Some(txt) = as_style.content.clone() {
@@ -1129,6 +1181,17 @@ fn render_inline_box_element(
     chip.child(content).into_any_element()
 }
 
+#[derive(Clone, Copy)]
+enum TextWidthMode {
+    /// Shrink-wrap to intrinsic content width (used inside inline chips/badges).
+    Intrinsic,
+    /// Take 100% of parent width and allow shrinking below unwrapped content width.
+    Full,
+    /// Shrink-wrap short runs inside a `flex_wrap` row, but clamp to 100% of row width
+    /// with `min-width: 0` so long runs wrap instead of overflowing.
+    WrapWithinParent,
+}
+
 fn layout_inline_items_intrinsic(
     items: Vec<InlineItem>,
     style: &ComputedStyle,
@@ -1140,7 +1203,9 @@ fn layout_inline_items_intrinsic(
     }
     if groups.len() == 1 {
         return match groups.into_iter().next().unwrap() {
-            CoalescedItem::Text(spans) => build_text_element(spans, style, false, ctx),
+            CoalescedItem::Text(spans) => {
+                build_text_element(spans, style, TextWidthMode::Intrinsic, ctx)
+            }
             CoalescedItem::Element(el) => el,
         };
     }
@@ -1149,7 +1214,12 @@ fn layout_inline_items_intrinsic(
     for g in groups {
         match g {
             CoalescedItem::Text(spans) => {
-                row = row.child(build_text_element(spans, style, false, ctx));
+                row = row.child(build_text_element(
+                    spans,
+                    style,
+                    TextWidthMode::Intrinsic,
+                    ctx,
+                ));
             }
             CoalescedItem::Element(el) => row = row.child(el),
         }
@@ -1171,7 +1241,7 @@ fn layout_inline_items(
 
     if groups.len() == 1 {
         return match groups.pop().unwrap() {
-            CoalescedItem::Text(spans) => build_text_element(spans, style, true, ctx),
+            CoalescedItem::Text(spans) => build_text_element(spans, style, TextWidthMode::Full, ctx),
             CoalescedItem::Element(el) => {
                 let mut row = h_flex().w_full().items_center();
                 if is_right {
@@ -1201,20 +1271,31 @@ fn layout_inline_items(
                 row = row.child(el);
             }
         }
-        let text_el = build_text_element(spans, style, true, ctx);
+        let text_el = build_text_element(spans, style, TextWidthMode::Full, ctx);
         row = row.child(div().flex_1().min_w(px(0.0)).child(text_el));
         return row.into_any_element();
     }
 
     // General wrapping inline flow (e.g., `to soak ▸`, or multiple synonym/tag chips).
-    let mut row = div().flex().flex_row().flex_wrap().items_center().w_full();
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .w_full()
+        .min_w(px(0.0));
     if is_right {
         row = row.justify_end();
     }
     for g in groups {
         match g {
             CoalescedItem::Text(spans) => {
-                row = row.child(build_text_element(spans, style, false, ctx));
+                row = row.child(build_text_element(
+                    spans,
+                    style,
+                    TextWidthMode::WrapWithinParent,
+                    ctx,
+                ));
             }
             CoalescedItem::Element(el) => {
                 row = row.child(el);
@@ -1272,7 +1353,7 @@ fn coalesce_inline_items(items: Vec<InlineItem>) -> Vec<CoalescedItem> {
 fn build_text_element(
     spans: Vec<TextSpanData>,
     style: &ComputedStyle,
-    w_full: bool,
+    width_mode: TextWidthMode,
     ctx: &mut RenderCtx<'_>,
 ) -> AnyElement {
     let mut full_text = String::new();
@@ -1296,18 +1377,51 @@ fn build_text_element(
         return div().into_any_element();
     }
 
-    let styled = StyledText::new(SharedString::from(full_text)).with_highlights(highlights);
+    let inner: AnyElement = if !ctx.selectable {
+        let styled = StyledText::new(SharedString::from(full_text)).with_highlights(highlights);
+        if link_ranges.is_empty() {
+            styled.into_any_element()
+        } else {
+            let ranges: Vec<Range<usize>> = link_ranges.iter().map(|(r, _)| r.clone()).collect();
+            let hrefs: Vec<String> = link_ranges.into_iter().map(|(_, h)| h).collect();
+            let on_link_click = ctx.on_link_click.clone();
+            let id = ctx.alloc_id("css-link-txt");
 
-    let inner: AnyElement = if link_ranges.is_empty() {
-        styled.into_any_element()
+            InteractiveText::new(id, styled)
+                .on_click(ranges, move |range_idx, window, cx| {
+                    if let Some(href) = hrefs.get(range_idx) {
+                        if let Some(query) = extract_yomitan_query_link(href) {
+                            on_link_click(query, window, cx);
+                        } else if href.starts_with("http://") || href.starts_with("https://") {
+                            cx.open_url(href);
+                        }
+                    }
+                })
+                .into_any_element()
+        }
+    } else if link_ranges.is_empty() {
+        let id = ctx.alloc_id("css-sel-txt");
+        let order = ctx.next_doc_order();
+        SelectableText::new(id, SharedString::from(full_text))
+            .document_order(order)
+            .highlights(highlights)
+            .into_any_element()
     } else {
+        let id = ctx.alloc_id("css-sel-link-txt");
+        let order = ctx.next_doc_order();
         let ranges: Vec<Range<usize>> = link_ranges.iter().map(|(r, _)| r.clone()).collect();
         let hrefs: Vec<String> = link_ranges.into_iter().map(|(_, h)| h).collect();
         let on_link_click = ctx.on_link_click.clone();
-        let id = ctx.alloc_id("css-link-txt");
+        let text = SharedString::from(full_text);
+        let styled = StyledText::new(text.clone()).with_highlights(highlights);
 
-        InteractiveText::new(id, styled)
-            .on_click(ranges, move |range_idx, window, cx| {
+        SelectableInteractiveText {
+            id,
+            text,
+            styled_text: styled,
+            document_order: order,
+            clickable_ranges: ranges,
+            on_click: Some(Rc::new(move |range_idx, window, cx| {
                 if let Some(href) = hrefs.get(range_idx) {
                     if let Some(query) = extract_yomitan_query_link(href) {
                         on_link_click(query, window, cx);
@@ -1315,13 +1429,20 @@ fn build_text_element(
                         cx.open_url(href);
                     }
                 }
-            })
-            .into_any_element()
+            })),
+        }
+        .into_any_element()
     };
 
     let mut wrapper = div();
-    if w_full {
-        wrapper = wrapper.w_full();
+    match width_mode {
+        TextWidthMode::Intrinsic => {}
+        TextWidthMode::Full => {
+            wrapper = wrapper.w_full().min_w(px(0.0));
+        }
+        TextWidthMode::WrapWithinParent => {
+            wrapper = wrapper.min_w(px(0.0)).max_w_full();
+        }
     }
     let ws = wrapper.style();
     ws.text.color = Some(style.color);
@@ -1365,4 +1486,255 @@ fn to_upper_roman(mut num: usize) -> String {
         }
     }
     out
+}
+
+type LinkRangeClickCallback = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
+
+struct SelectableInteractiveState {
+    handle: TextSelectionHandle,
+    _refresh: Subscription,
+    mouse_down: Rc<Cell<Option<(Point<Pixels>, usize)>>>,
+}
+
+struct SelectableInteractiveText {
+    id: ElementId,
+    text: SharedString,
+    styled_text: StyledText,
+    document_order: u64,
+    clickable_ranges: Vec<Range<usize>>,
+    on_click: Option<LinkRangeClickCallback>,
+}
+
+fn selection_quad_bounds(
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+) -> Vec<Bounds<Pixels>> {
+    if start.y == end.y {
+        return vec![Bounds::from_corners(
+            start,
+            Point::new(end.x, end.y + line_height),
+        )];
+    }
+
+    let mut quads = vec![Bounds::from_corners(
+        start,
+        Point::new(bounds.right(), start.y + line_height),
+    )];
+    if end.y > start.y + line_height {
+        quads.push(Bounds::from_corners(
+            Point::new(bounds.left(), start.y + line_height),
+            Point::new(bounds.right(), end.y),
+        ));
+    }
+    quads.push(Bounds::from_corners(
+        Point::new(bounds.left(), end.y),
+        Point::new(end.x, end.y + line_height),
+    ));
+    quads
+}
+
+fn paint_selection_quads(
+    layout: &TextLayout,
+    range: Range<usize>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let (Some(start), Some(end)) = (
+        layout.position_for_index(range.start),
+        layout.position_for_index(range.end),
+    ) else {
+        return;
+    };
+    for bounds in selection_quad_bounds(start, end, layout.bounds(), layout.line_height()) {
+        window.paint_quad(PaintQuad {
+            bounds,
+            background: color.into(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::default(),
+        });
+    }
+}
+
+impl Element for SelectableInteractiveText {
+    type RequestLayoutState = TextSelectionHandle;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let handle = window.with_element_state(
+            global_id.expect("SelectableInteractiveText must have a stable element id"),
+            |retained: Option<SelectableInteractiveState>, window| {
+                let retained = retained.unwrap_or_else(|| {
+                    let handle = TextSelectionHandle::new(self.text.clone(), cx);
+                    let refresh = handle.refresh_window_on_change(window, cx);
+                    SelectableInteractiveState {
+                        handle,
+                        _refresh: refresh,
+                        mouse_down: Rc::new(Cell::new(None)),
+                    }
+                });
+                (retained.handle.clone(), retained)
+            },
+        );
+        let (layout_id, ()) = self.styled_text.request_layout(None, inspector_id, window, cx);
+        (layout_id, handle)
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        handle: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.styled_text
+            .prepaint(None, inspector_id, bounds, &mut (), window, cx);
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
+            .with_document_order(self.document_order)
+            .with_text_bounds(vec![bounds])
+            .with_rendered_element(handle, window, cx);
+        handle.register(registration, window, cx);
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        handle: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let layout = self.styled_text.layout().clone();
+        let projection = handle.update_runs(
+            &[
+                TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
+                    .with_document_order(self.document_order),
+            ],
+            cx,
+        );
+        let color = Theme::global(cx).tokens.colors.selection;
+        for range in projection.ranges().iter().flatten().cloned() {
+            paint_selection_quads(&layout, range, color, window);
+        }
+
+        let clickable_ranges = std::mem::take(&mut self.clickable_ranges);
+        if let Some(on_click) = self.on_click.take() {
+            let mouse_down = window.with_element_state(
+                global_id.expect("SelectableInteractiveText must have a stable element id"),
+                |retained: Option<SelectableInteractiveState>, _| {
+                    let state = retained.expect("SelectableInteractiveState initialized in request_layout");
+                    (state.mouse_down.clone(), state)
+                },
+            );
+
+            let hitbox_down = hitbox.clone();
+            let layout_down = layout.clone();
+            let down_cell = mouse_down.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && hitbox_down.is_hovered(window)
+                {
+                    if let Ok(ix) = layout_down.index_for_position(event.position) {
+                        down_cell.set(Some((event.position, ix)));
+                    } else {
+                        down_cell.set(None);
+                    }
+                }
+            });
+
+            let hitbox_up = hitbox.clone();
+            let layout_up = layout;
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                let Some((down_pos, down_ix)) = mouse_down.take() else {
+                    return;
+                };
+                if !hitbox_up.is_hovered(window) {
+                    return;
+                }
+                if (event.position.x - down_pos.x).abs() > px(4.0)
+                    || (event.position.y - down_pos.y).abs() > px(4.0)
+                {
+                    return;
+                }
+                if let Ok(up_ix) = layout_up.index_for_position(event.position) {
+                    if let Some(range_idx) = clickable_ranges
+                        .iter()
+                        .position(|r| r.contains(&down_ix) && r.contains(&up_ix))
+                    {
+                        on_click(range_idx, window, cx);
+                    }
+                }
+            });
+        }
+
+        self.styled_text
+            .paint(None, inspector_id, bounds, &mut (), &mut (), window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::selection_quad_bounds;
+
+    #[test]
+    fn selection_quad_bounds_single_two_and_three_plus_lines() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+
+        // Single line
+        assert_eq!(
+            selection_quad_bounds(point(px(20.), px(20.)), point(px(60.), px(20.)), bounds, px(20.)),
+            vec![Bounds::from_corners(
+                point(px(20.), px(20.)),
+                point(px(60.), px(40.)),
+            )]
+        );
+
+        // Two lines (no middle full-width quad)
+        assert_eq!(
+            selection_quad_bounds(point(px(30.), px(20.)), point(px(50.), px(40.)), bounds, px(20.)),
+            vec![
+                Bounds::from_corners(point(px(30.), px(20.)), point(px(110.), px(40.))),
+                Bounds::from_corners(point(px(10.), px(40.)), point(px(50.), px(60.))),
+            ]
+        );
+
+        // Three+ lines (includes full-width middle quad)
+        assert_eq!(
+            selection_quad_bounds(point(px(40.), px(20.)), point(px(30.), px(80.)), bounds, px(20.)),
+            vec![
+                Bounds::from_corners(point(px(40.), px(20.)), point(px(110.), px(40.))),
+                Bounds::from_corners(point(px(10.), px(40.)), point(px(110.), px(80.))),
+                Bounds::from_corners(point(px(10.), px(80.)), point(px(30.), px(100.))),
+            ]
+        );
+    }
 }

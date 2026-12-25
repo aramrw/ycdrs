@@ -12,6 +12,7 @@ use crate::{DictGroup, FastHashMap};
 use super::DictionariesView;
 use super::card::{render_dict_card, render_folded_group_card, render_unfolded_group_section};
 use super::groups::TopSlot;
+use super::header::render_frequency_sorting_section;
 
 /// Renders the live dictionary import progress card when an import is active.
 pub fn render_import_progress(
@@ -108,6 +109,14 @@ pub fn render_dict_list(
                     ),
             )
             .into_any_element();
+    }
+
+    if view.summaries.iter().any(|s| {
+        s.counts.term_meta.meta.freq > 0
+            && view.enabled_map.get(&s.title).copied().unwrap_or(false)
+    }) || view.sort_frequency_dictionary.is_some()
+    {
+        list = list.child(render_frequency_sorting_section(view, cx));
     }
 
     let mut summary_map: FastHashMap<&str, (usize, &DictionarySummary)> =

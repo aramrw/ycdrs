@@ -14,7 +14,7 @@ path = "src/main.rs"
 gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
 yomichan_gpui = { path = "../yomichan_gpui" }
 yomichan_ipc = { path = "../yomichan_ipc" }
-yomichan_rs = { path = "../../yomichan_rs", features = ["anki"] }
+yomichan_rs = { path = "../../yomichan_rs", features = ["anki", "audio"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 mimalloc = "0.1"

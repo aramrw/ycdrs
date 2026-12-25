@@ -21,6 +21,7 @@ use yomichan_rs::SearchSegment;
 
 use crate::FastHashSet;
 
+use crate::anki_cache::{SharedAnkiTermCache, SharedSessionMinedTerms};
 use crate::drafts::PendingNotesDb;
 use crate::lookup_view::{LookupResultsEvent, LookupResultsView};
 use crate::service::{LookupOutcome, SharedYomichan, lookup_text};
@@ -130,12 +131,32 @@ impl SearchView {
         self
     }
 
-    fn drafted_terms_for_active_profile(&self) -> Arc<FastHashSet<String>> {
+    pub(super) fn drafted_terms_for_active_profile(&self) -> Arc<FastHashSet<String>> {
         let profile = self.ycd.active_profile_name();
         self.drafts_db
             .as_ref()
             .map(|db| db.drafted_terms_for_profile(&profile))
             .unwrap_or_else(|| Arc::new(FastHashSet::new()))
+    }
+
+    pub(crate) fn sync_results_view_caches(&self, cx: &mut Context<Self>) {
+        let active_profile = self.ycd.active_profile_name();
+        let drafted = self.drafted_terms_for_active_profile();
+        let cached_anki = cx
+            .try_global::<SharedAnkiTermCache>()
+            .map(|c| c.terms_for_active_profile(&self.ycd));
+        let session_mined = cx
+            .try_global::<SharedSessionMinedTerms>()
+            .map(|s| s.snapshot_for_profile(&active_profile));
+        self.results_view.update(cx, |v, cx| {
+            v.set_drafted_terms(drafted, cx);
+            if let Some(anki_terms) = cached_anki {
+                v.set_existing_anki_terms(anki_terms, cx);
+            }
+            if let Some(session) = session_mined {
+                v.set_session_mined(session, cx);
+            }
+        });
     }
 
     /// Syncs the compiled stylesheet cache into the results view (e.g. after dictionary changes).
@@ -234,9 +255,7 @@ impl SearchView {
 
     /// Syncs drafted terms from SQLite and re-checks Anki existence for the active results.
     pub fn sync_drafts_and_recheck(&mut self, cx: &mut Context<Self>) {
-        let drafted = self.drafted_terms_for_active_profile();
-        self.results_view
-            .update(cx, |v, cx| v.set_drafted_terms(drafted, cx));
+        self.sync_results_view_caches(cx);
         if let Some(outcome) = self.results_view.read(cx).current().cloned() {
             self.check_anki_existence_for_outcome(&outcome, cx);
         }
@@ -262,6 +281,24 @@ impl SearchView {
         );
         cx.emit(SearchViewEvent::ProfileChanged);
         cx.notify();
+    }
+
+    pub(super) fn current_query_text(&self, cx: &gpui_kit::App) -> String {
+        self.input_state.read(cx).value().to_string()
+    }
+
+    pub(super) fn active_segment_text(&self) -> Option<String> {
+        self.active_segment_idx
+            .and_then(|idx| self.segments.get(idx))
+            .map(|seg| seg.text.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(super) fn active_definition_hint(&self) -> Option<String> {
+        let idx = self.active_segment_idx?;
+        let seg = self.segments.get(idx)?;
+        let entry = seg.entries.first()?;
+        crate::ui_actions::format_definition_hint(entry)
     }
 
     pub fn search_immediately(
@@ -321,11 +358,10 @@ impl SearchView {
                             focused.parsed_doms = outcome.parsed_doms;
                         }
                         this.check_anki_existence_for_outcome(&focused, cx);
-                        let drafted = this.drafted_terms_for_active_profile();
                         this.results_view.update(cx, |v, cx| {
                             v.set_root_result(focused, Some(query), cx);
-                            v.set_drafted_terms(drafted, cx);
                         });
+                        this.sync_results_view_caches(cx);
                         cx.notify();
                     }
                 });
@@ -374,11 +410,10 @@ impl SearchView {
             parsed_doms: None,
         };
         self.check_anki_existence_for_outcome(&outcome, cx);
-        let drafted = self.drafted_terms_for_active_profile();
         self.results_view.update(cx, |v, cx| {
             v.set_root_result(outcome, Some(sentence), cx);
-            v.set_drafted_terms(drafted, cx);
         });
+        self.sync_results_view_caches(cx);
         cx.notify();
     }
 
@@ -396,6 +431,7 @@ impl SearchView {
                         this.check_anki_existence_for_outcome(&outcome, cx);
                         this.results_view
                             .update(cx, |v, cx| v.push_recursive_result(outcome, cx));
+                        this.sync_results_view_caches(cx);
                     });
                 }
             }

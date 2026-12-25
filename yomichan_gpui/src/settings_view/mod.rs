@@ -1,8 +1,10 @@
 mod sections;
 
+use std::path::PathBuf;
+
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, Window,
+    PathPromptOptions, Render, Styled, Window,
     component::{
         ActiveTheme,
         input::InputState,
@@ -14,14 +16,33 @@ use gpui_kit::{
 };
 use yomichan_rs::settings::core::SearchResolution;
 
+use crate::drafts::default_data_dir;
 use crate::service::SharedYomichan;
+use crate::settings_backup::{
+    DEFAULT_EXPORT_FILENAME, export_settings_to_path, import_settings_from_path,
+};
 use crate::toast::push_toast;
 use crate::ui_config::SharedUiSettings;
 
 use sections::{
-    render_header, render_language_section, render_profiles_section, render_storage_section,
-    render_toggle_card,
+    render_backup_section, render_header, render_language_section, render_profiles_section,
+    render_storage_section, render_toggle_card,
 };
+
+fn default_export_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    default_data_dir()
+}
 
 const LANGUAGES: [(&str, &str); 6] = [
     ("ja", "Japanese"),
@@ -171,6 +192,93 @@ impl SettingsView {
         cx.emit(SettingsViewEvent::Changed);
         cx.notify();
     }
+
+    pub(super) fn export_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_new_path(&default_export_dir(), Some(DEFAULT_EXPORT_FILENAME));
+        let ycd = self.ycd.clone();
+        let ui_settings = self.ui_settings.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let selected: Option<PathBuf> = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let Some(path) = selected else {
+                return;
+            };
+
+            let result = export_settings_to_path(&ycd, &ui_settings, &path);
+            let _ = this.update_in(cx, |_, window, cx| match result {
+                Ok(backup) => {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(DEFAULT_EXPORT_FILENAME);
+                    push_toast(
+                        window,
+                        cx,
+                        Notification::success(format!(
+                            "Exported settings ({} profile(s)) to {filename}.",
+                            backup.yomichan_options.profiles.len()
+                        )),
+                    );
+                }
+                Err(err) => {
+                    push_toast(
+                        window,
+                        cx,
+                        Notification::error(format!("Failed to export settings: {err}")),
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn import_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Settings Backup (.json)".into()),
+        });
+        let ycd = self.ycd.clone();
+        let ui_settings = self.ui_settings.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let selected: Option<PathBuf> = rx
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+                .and_then(|mut p| p.drain(..1).next());
+            let Some(path) = selected else {
+                return;
+            };
+
+            let result = import_settings_from_path(&ycd, &ui_settings, &path);
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(backup) => {
+                    this.sync_from_options();
+                    push_toast(
+                        window,
+                        cx,
+                        Notification::success(format!(
+                            "Imported settings ({} profile(s)).",
+                            backup.yomichan_options.profiles.len()
+                        )),
+                    );
+                    cx.emit(SettingsViewEvent::Changed);
+                    cx.notify();
+                }
+                Err(err) => {
+                    push_toast(
+                        window,
+                        cx,
+                        Notification::error(format!("Failed to import settings: {err}")),
+                    );
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 impl Render for SettingsView {
@@ -193,6 +301,7 @@ impl Render for SettingsView {
                 |this, next| this.ui_settings.set_queue_notes_by_default(next),
                 cx,
             ))
+            .child(render_backup_section(cx))
             .child(render_storage_section(self, cx));
 
         v_flex()
