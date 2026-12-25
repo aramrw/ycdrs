@@ -100,11 +100,13 @@ fn snapshot_note_tx(
         String,
         Option<i64>,
         Option<i64>,
+        Option<String>,
     )> = conn
         .query_row(
             "SELECT p.term, p.reading, p.definition, p.sentence, p.audio_path, p.image_path, p.tags_json,
                     (SELECT m.blob_id FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'audio'),
-                    (SELECT m.blob_id FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'image')
+                    (SELECT m.blob_id FROM pending_note_media m WHERE m.note_id = p.id AND m.kind = 'image'),
+                    p.serialized_entry_json
              FROM pending_notes p
              WHERE p.id = ?1 AND p.deleted_at IS NULL",
             params![note_id],
@@ -119,6 +121,7 @@ fn snapshot_note_tx(
                     row.get(6)?,
                     row.get(7)?,
                     row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
@@ -134,6 +137,7 @@ fn snapshot_note_tx(
         tags_json,
         audio_blob_id,
         image_blob_id,
+        serialized_entry_json,
     )) = existing
     else {
         return Ok(None);
@@ -143,7 +147,7 @@ fn snapshot_note_tx(
         "INSERT INTO pending_note_revisions
             (note_id, created_at, reason, term, reading, definition, sentence, audio_path, image_path,
              audio_blob_id, image_blob_id, tags_json, serialized_entry_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             note_id,
             unix_now_secs(),
@@ -157,6 +161,7 @@ fn snapshot_note_tx(
             audio_blob_id,
             image_blob_id,
             tags_json,
+            serialized_entry_json,
         ],
     )?;
     let rev_id = conn.last_insert_rowid();
@@ -750,6 +755,63 @@ impl PendingNotesDb {
     ) -> anyhow::Result<()> {
         let _ = self.update_term_and_sentence_with_history(id, term, sentence, true)?;
         Ok(())
+    }
+
+    /// Replaces an active draft's term, reading, plain definition, and serialized dictionary entry
+    /// while preserving its sentence, media attachments, and tags.
+    ///
+    /// Clears any cached `TermAudio` blob if the headword term changed. Returns `Ok(Some(updated))`
+    /// if the active draft existed, or `Ok(None)` if not found.
+    pub fn update_entry_with_history(
+        &self,
+        id: i64,
+        entry: &TermDictionaryEntry,
+        record_history: bool,
+    ) -> anyhow::Result<Option<DraftNote>> {
+        let payload = payload_from_entry(entry, None, None, None);
+        let (updated, orphan_blobs) = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            let prev_term: Option<String> = tx
+                .query_row(
+                    "SELECT term FROM pending_notes WHERE id = ?1 AND deleted_at IS NULL",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(prev_term) = prev_term else {
+                return Ok(None);
+            };
+
+            if record_history {
+                snapshot_note_tx(&tx, id, DraftRevisionReason::ManualEdit)?;
+            }
+
+            tx.execute(
+                "UPDATE pending_notes
+                 SET term = ?1, reading = ?2, definition = ?3, serialized_entry_json = ?4
+                 WHERE id = ?5 AND deleted_at IS NULL",
+                params![
+                    payload.term,
+                    payload.reading,
+                    payload.definition,
+                    payload.serialized_entry_json,
+                    id,
+                ],
+            )?;
+
+            if prev_term.trim() != payload.term.trim() {
+                clear_note_media(&tx, id, DraftMediaKind::TermAudio)?;
+            }
+
+            let orphan_blobs = gc_orphan_blobs(&tx)?;
+            let updated = query_draft_by_id(&tx, id, true)?;
+            tx.commit()?;
+            self.drafted_cache.store(Arc::new(query_drafted_cache(&conn)));
+            (updated, orphan_blobs)
+        };
+        remove_blob_preview_files(&orphan_blobs);
+        Ok(updated)
     }
 
     /// Returns the newest active draft row ID for `profile`, if any.

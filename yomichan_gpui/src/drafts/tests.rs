@@ -867,3 +867,52 @@ fn attach_term_audio_if_matching_isolates_from_sentence_audio_and_clears_on_term
 
     db.delete(id).unwrap();
 }
+
+#[test]
+fn update_entry_with_history_swaps_definition_and_preserves_revision_entry() {
+    let db = PendingNotesDb::in_memory().expect("in-memory drafts db");
+    let mut entry_a = super::synthetic_entry_from_term_reading("seltsam", "");
+    entry_a.score = 10;
+    let mut entry_b = super::synthetic_entry_from_term_reading("Tag", "tag");
+    entry_b.score = 20;
+
+    let mut payload_a = super::payload_from_entry(&entry_a, Some("Eines Tages ..."), None, None);
+    payload_a.tags = vec!["mpv".to_string(), "ep02".to_string()];
+    payload_a.profile = Some("German".to_string());
+    let id = db.insert_payload(&payload_a).expect("insert draft");
+    assert!(
+        db.replace_term_audio_if_matching(id, "seltsam", "seltsam.mp3", b"AUDIO_A")
+            .unwrap()
+    );
+
+    let updated = db
+        .update_entry_with_history(id, &entry_b, true)
+        .expect("update entry")
+        .expect("updated draft");
+    assert_eq!(updated.term, "Tag");
+    assert_eq!(updated.reading, "tag");
+    assert_eq!(updated.sentence.as_deref(), Some("Eines Tages ..."));
+    assert_eq!(updated.tags, vec!["mpv", "ep02"]);
+    assert!(db.get_media(id, DraftMediaKind::TermAudio).unwrap().is_none());
+    let parsed_updated: yomichan_rs::TermDictionaryEntry =
+        serde_json::from_str(updated.serialized_entry_json.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed_updated.score, 20);
+
+    let revs = db.list_revisions(id).expect("list revisions");
+    assert_eq!(revs.len(), 1);
+    assert_eq!(revs[0].term, "seltsam");
+    let rev_entry: yomichan_rs::TermDictionaryEntry =
+        serde_json::from_str(revs[0].serialized_entry_json.as_deref().unwrap()).unwrap();
+    assert_eq!(rev_entry.score, 10);
+
+    let restored = db
+        .restore_revision(id, revs[0].id)
+        .expect("restore revision")
+        .expect("restored draft");
+    assert_eq!(restored.term, "seltsam");
+    assert_eq!(restored.sentence.as_deref(), Some("Eines Tages ..."));
+    assert_eq!(restored.tags, vec!["mpv", "ep02"]);
+    let parsed_restored: yomichan_rs::TermDictionaryEntry =
+        serde_json::from_str(restored.serialized_entry_json.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed_restored.score, 10);
+}

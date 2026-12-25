@@ -1,4 +1,5 @@
 mod audio;
+mod picker;
 mod render;
 
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ use crate::toast::push_toast;
 
 use super::{AnkiView, AnkiViewEvent};
 
+use picker::TermLookupPickerState;
 pub(super) use render::render_draft_modal;
 
 /// State for the interactive Anki Card Mockup modal in [`AnkiView`].
@@ -49,6 +51,11 @@ pub(crate) struct DraftModalState {
     pub viewing_revision_id: Option<i64>,
     pub revision_image_path: Option<PathBuf>,
     pub revision_audio_path: Option<PathBuf>,
+    pub revision_parsed_entry: Option<TermDictionaryEntry>,
+    pub revision_parsed_doms: Option<Arc<Vec<Vec<Vec<Vec<DomNode>>>>>>,
+    pub term_picker: Option<TermLookupPickerState>,
+    pub term_picker_gen: u64,
+    pub term_picker_task: Option<gpui_kit::Task<()>>,
     pub session_snapshot_taken: bool,
     pub suppress_autosave: bool,
     pub last_known_term: String,
@@ -150,13 +157,17 @@ impl AnkiView {
                         return;
                     }
                     let updated_term = updated_term.clone();
-                    if let Some(modal) = this.modal.as_mut() {
-                        if modal.last_known_term.trim() != updated_term.trim() {
-                            modal.reset_term_audio(None);
-                        }
+                    let trimmed = updated_term.trim();
+                    let saved_term = this
+                        .modal
+                        .as_ref()
+                        .map(|m| m.last_known_term.trim().to_string())
+                        .unwrap_or_default();
+                    if trimmed == saved_term || trimmed.is_empty() {
+                        this.clear_modal_term_picker(cx);
+                    } else {
+                        this.start_modal_term_lookup(updated_term, cx);
                     }
-                    this.auto_save_modal(cx);
-                    this.check_single_draft_duplicate(updated_term, cx);
                 }
                 AnkiTermSearchEvent::TargetChanged(target) => {
                     if let Some(modal) = this.modal.as_mut() {
@@ -221,6 +232,11 @@ impl AnkiView {
             viewing_revision_id: None,
             revision_image_path: None,
             revision_audio_path: None,
+            revision_parsed_entry: None,
+            revision_parsed_doms: None,
+            term_picker: None,
+            term_picker_gen: 0,
+            term_picker_task: None,
             session_snapshot_taken: false,
             suppress_autosave: false,
             last_known_term: initial_term.clone(),
@@ -284,6 +300,8 @@ impl AnkiView {
                 modal.viewing_revision_id = None;
                 modal.revision_image_path = None;
                 modal.revision_audio_path = None;
+                modal.revision_parsed_entry = None;
+                modal.revision_parsed_doms = None;
             }
         }
     }
@@ -323,6 +341,9 @@ impl AnkiView {
         .unwrap_or_default();
         let preferred_url = crate::term_audio::get_preferred_url(&self.ycd, &term, &reading);
         if let Some(modal) = self.modal.as_mut() {
+            modal.term_picker_task.take();
+            modal.term_picker_gen = modal.term_picker_gen.wrapping_add(1);
+            modal.term_picker = None;
             modal.overwrite_target = None;
             modal.suppress_autosave = false;
             modal.reset_term_audio(preferred_url);
@@ -342,7 +363,11 @@ impl AnkiView {
         }
         let draft_id = modal.draft_id;
         let record_history = !modal.session_snapshot_taken;
-        let new_term = modal.term_search.read(cx).value(cx);
+        let new_term = if modal.term_picker.is_some() {
+            modal.last_known_term.clone()
+        } else {
+            modal.term_search.read(cx).value(cx)
+        };
         let new_sentence_raw = modal.sentence_input.read(cx).value().to_string();
         let new_sentence = (!new_sentence_raw.trim().is_empty())
             .then(|| new_sentence_raw.trim().to_string());
@@ -410,6 +435,8 @@ impl AnkiView {
             modal.viewing_revision_id = None;
             modal.revision_image_path = None;
             modal.revision_audio_path = None;
+            modal.revision_parsed_entry = None;
+            modal.revision_parsed_doms = None;
         }
         cx.notify();
     }
@@ -420,11 +447,22 @@ impl AnkiView {
         };
         modal.stop_audio();
         modal.reset_term_audio(None);
+        modal.term_picker_task.take();
+        modal.term_picker_gen = modal.term_picker_gen.wrapping_add(1);
+        modal.term_picker = None;
         modal.is_playing_audio = false;
         modal.viewing_revision_id = rev_id;
 
         if let Some(rid) = rev_id {
             if let Some(rev) = modal.revisions.iter().find(|r| r.id == rid) {
+                modal.revision_parsed_entry = rev
+                    .serialized_entry_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<TermDictionaryEntry>(raw).ok());
+                modal.revision_parsed_doms = modal
+                    .revision_parsed_entry
+                    .as_ref()
+                    .map(|entry| parse_outcome_doms(std::slice::from_ref(entry)));
                 modal.revision_image_path = rev
                     .image_blob_id
                     .and_then(|bid| {
@@ -459,10 +497,14 @@ impl AnkiView {
                 modal.viewing_revision_id = None;
                 modal.revision_image_path = None;
                 modal.revision_audio_path = None;
+                modal.revision_parsed_entry = None;
+                modal.revision_parsed_doms = None;
             }
         } else {
             modal.revision_image_path = None;
             modal.revision_audio_path = None;
+            modal.revision_parsed_entry = None;
+            modal.revision_parsed_doms = None;
         }
         cx.notify();
     }
@@ -504,6 +546,11 @@ impl AnkiView {
                     modal.viewing_revision_id = None;
                     modal.revision_image_path = None;
                     modal.revision_audio_path = None;
+                    modal.revision_parsed_entry = None;
+                    modal.revision_parsed_doms = None;
+                    modal.term_picker_task.take();
+                    modal.term_picker_gen = modal.term_picker_gen.wrapping_add(1);
+                    modal.term_picker = None;
                     modal.reset_term_audio(preferred_url);
                     modal.session_snapshot_taken = false;
                     modal.last_known_term = restored_term.clone();

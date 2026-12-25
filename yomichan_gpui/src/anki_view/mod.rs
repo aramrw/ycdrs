@@ -294,6 +294,58 @@ impl AnkiView {
         .detach();
     }
 
+    pub(crate) fn check_candidate_terms_in_anki(
+        &mut self,
+        terms: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut unique = Vec::new();
+        let mut seen = FastHashSet::new();
+        for term in terms {
+            let trimmed = term.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique.push(trimmed.to_string());
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
+        let anki = self.ycd.0.read().anki().clone();
+        let scope = active_anki_cache_scope(&self.ycd);
+        let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let query = unique.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { anki.find_existing_terms(&query) })
+                    .await;
+
+                if let Ok(found_std) = res {
+                    let found: FastHashSet<String> = found_std.into_iter().collect();
+                    if let (Some(cache), Some(scope)) = (&anki_cache, &scope) {
+                        cache.reconcile_checked_terms(scope, &unique, &found);
+                    }
+                    let _ = this.update(&mut cx, |this, cx| {
+                        for term in &unique {
+                            let lower = term.to_lowercase();
+                            if found.contains(term) || found.contains(&lower) {
+                                this.existing_anki_terms.insert(term.clone());
+                                this.existing_anki_terms.insert(lower);
+                            } else {
+                                this.existing_anki_terms.remove(term);
+                                this.existing_anki_terms.remove(&lower);
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn open_in_anki(
         &mut self,
         term: String,

@@ -174,8 +174,8 @@ impl AnkiView {
             .and_then(|rid| modal.revisions.iter().find(|r| r.id == rid))
         {
             Some((rev.term.clone(), rev.reading.clone(), true, false))
-        } else if modal.is_deleted {
-            Some((draft.term.clone(), draft.reading.clone(), true, true))
+        } else if modal.is_deleted || modal.term_picker.is_some() {
+            Some((draft.term.clone(), draft.reading.clone(), modal.is_deleted, true))
         } else {
             let term = modal.term_search.read(cx).value(cx);
             let use_saved_blob = term.trim() == draft.term.trim();

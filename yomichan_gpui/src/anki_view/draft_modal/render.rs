@@ -18,23 +18,28 @@ use gpui_kit::{
     },
     div, img,
     prelude::FluentBuilder as _,
-    px,
+    px, rgba,
 };
 
 use rapidhash::HashSetExt as _;
+use yomichan_rs::TermDictionaryEntry;
 
 use crate::FastHashSet;
 use crate::audio_picker::{
-    TermAudioSourcesState, render_term_audio_sources_menu, term_audio_button_icon,
+    TermAudioButtonState, TermAudioSourcesState, render_term_audio_sources_menu,
+    term_audio_button_icon,
 };
+use crate::css::DomNode;
 use crate::drafts::{DraftNote, DraftRevision, format_relative_time};
 use crate::glossary::{
     OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry, render_styled_glossary_entry,
 };
 use crate::lookup_view::badges::{dictionary_tag, inflection_tag};
+use crate::service::StylesheetMap;
 
 use super::super::AnkiView;
 use super::super::drafts_tab::render_draft_action_control;
+use super::picker::entry_first_gloss_snippet;
 
 enum RevisionCompareTarget<'a> {
     Draft(&'a DraftNote),
@@ -82,6 +87,91 @@ fn revision_diff_summary(rev: &DraftRevision, newer: RevisionCompareTarget<'_>) 
     }
 }
 
+fn render_entry_deinflections(entry: &TermDictionaryEntry) -> Option<AnyElement> {
+    let mut seen = FastHashSet::new();
+    let chains: Vec<String> = entry
+        .inflection_rule_chain_candidates
+        .iter()
+        .filter(|cand| !cand.inflection_rules.is_empty())
+        .map(|cand| {
+            cand.inflection_rules
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        })
+        .filter(|chain| !chain.is_empty() && seen.insert(chain.clone()))
+        .collect();
+    if chains.is_empty() {
+        return None;
+    }
+    let mut row = h_flex().w_full().flex_wrap().items_center().gap_1();
+    for chain in chains {
+        row = row.child(inflection_tag(&chain));
+    }
+    Some(row.into_any_element())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_entry_glossaries(
+    id_prefix: &str,
+    entry: &TermDictionaryEntry,
+    parsed_defs: Option<&[Vec<Vec<DomNode>>]>,
+    stylesheets: &StylesheetMap,
+    expanded_details: &FastHashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    cx: &mut Context<AnkiView>,
+) -> AnyElement {
+    let mut def_content = v_flex().w_full().gap_2();
+    for (def_idx, def) in entry.definitions.iter().enumerate() {
+        let dict_name = if def.dictionary_alias.is_empty() {
+            &def.dictionary
+        } else {
+            &def.dictionary_alias
+        };
+        let dict_stylesheet = stylesheets.get(&def.dictionary).map(Arc::as_ref);
+        let parsed_groups = parsed_defs.and_then(|defs| defs.get(def_idx));
+
+        let mut gloss_col = v_flex().w_full().gap_1().pl_2();
+        for (g_idx, group) in def.entries.iter().enumerate() {
+            let base_id = format!("{id_prefix}-{def_idx}-{g_idx}");
+            let gloss_el = match parsed_groups.and_then(|groups| groups.get(g_idx)) {
+                Some(parsed_dom) => render_styled_glossary_entry(
+                    base_id,
+                    group,
+                    parsed_dom,
+                    dict_stylesheet,
+                    false,
+                    expanded_details,
+                    on_link_click.clone(),
+                    on_toggle_detail.clone(),
+                    cx,
+                ),
+                None => render_glossary_entry(
+                    base_id,
+                    group,
+                    false,
+                    expanded_details,
+                    on_link_click.clone(),
+                    on_toggle_detail.clone(),
+                    cx,
+                ),
+            };
+            gloss_col = gloss_col.child(gloss_el);
+        }
+
+        def_content = def_content.child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(h_flex().items_center().gap_1().child(dictionary_tag(dict_name)))
+                .child(gloss_col),
+        );
+    }
+    def_content.into_any_element()
+}
+
 /// Renders the interactive Anki Card Mockup modal overlay inside [`AnkiView`].
 pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyElement {
     let Some(modal) = view.modal.as_ref() else {
@@ -111,7 +201,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
 
     let display_term = match viewing_rev {
         Some(rev) => rev.term.clone(),
-        None if modal.is_deleted => draft.term.clone(),
+        None if modal.is_deleted || modal.term_picker.is_some() => draft.term.clone(),
         None => modal.term_search.read(cx).value(cx),
     };
     let display_reading = viewing_rev
@@ -327,72 +417,62 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
             .into_any_element()
     };
 
-    let term_audio_control = (!display_term.trim().is_empty()).then(|| {
-        let draft_id = draft.id;
-        let term_audio_trigger = Button::new(ElementId::Name(
-            format!("draft-modal-term-audio-btn-{draft_id}").into(),
+    let draft_id = draft.id;
+    let entity_for_menu = cx.entity().clone();
+    let current_query = (
+        display_term.trim().to_string(),
+        display_reading.trim().to_string(),
+    );
+    let wrap_term_audio_hover = |trigger: AnyElement| {
+        let entity_for_menu = entity_for_menu.clone();
+        let current_query = current_query.clone();
+        HoverCard::new(ElementId::Name(
+            format!("draft-modal-term-audio-hover-{draft_id}").into(),
         ))
-        .outline()
-        .small()
-        .icon(term_audio_button_icon(modal.term_audio_state, cx))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.toggle_modal_term_audio(window, cx);
-        }));
-
-        let entity_for_menu = cx.entity().clone();
-        let current_query = (
-            display_term.trim().to_string(),
-            display_reading.trim().to_string(),
-        );
-        div().pt_1p5().child(
-            HoverCard::new(ElementId::Name(
-                format!("draft-modal-term-audio-hover-{draft_id}").into(),
-            ))
-            .anchor(gpui_kit::Anchor::TopLeft)
-            .open_delay(Duration::from_millis(120))
-            .close_delay(Duration::from_millis(240))
-            .p_1()
-            .trigger(term_audio_trigger)
-            .content(move |_, window, cx| {
-                let (sources_state, selected_url) = match entity_for_menu.read(cx).modal.as_ref() {
-                    Some(m) => {
-                        let st = if m.term_audio_query.as_ref() == Some(&current_query) {
-                            m.term_audio_sources.clone()
-                        } else {
-                            TermAudioSourcesState::NotLoaded
-                        };
-                        (st, m.selected_term_audio_url.clone())
-                    }
-                    None => (TermAudioSourcesState::NotLoaded, None),
-                };
-                let entity_to_load = entity_for_menu.clone();
-                let entity_for_query = entity_for_menu.clone();
-                let entity_for_click = entity_for_menu.clone();
-                render_term_audio_sources_menu(
-                    format!("draft-modal-term-audio-{draft_id}"),
-                    sources_state,
-                    selected_url,
-                    move |window, cx| {
-                        entity_to_load.update(cx, |this, cx| {
-                            this.load_modal_term_audio_sources(window, cx);
-                        });
-                    },
-                    move |src, window, cx| {
-                        entity_for_query.update(cx, |this, cx| {
-                            this.query_modal_term_audio_source(src, window, cx);
-                        });
-                    },
-                    move |cand, window, cx| {
-                        entity_for_click.update(cx, |this, cx| {
-                            this.select_modal_term_audio_candidate(cand, window, cx);
-                        });
-                    },
-                    window,
-                    cx,
-                )
-            }),
-        )
-    });
+        .anchor(gpui_kit::Anchor::TopLeft)
+        .open_delay(Duration::from_millis(120))
+        .close_delay(Duration::from_millis(240))
+        .p_1()
+        .trigger(trigger)
+        .content(move |_, window, cx| {
+            let (sources_state, selected_url) = match entity_for_menu.read(cx).modal.as_ref() {
+                Some(m) => {
+                    let st = if m.term_audio_query.as_ref() == Some(&current_query) {
+                        m.term_audio_sources.clone()
+                    } else {
+                        TermAudioSourcesState::NotLoaded
+                    };
+                    (st, m.selected_term_audio_url.clone())
+                }
+                None => (TermAudioSourcesState::NotLoaded, None),
+            };
+            let entity_to_load = entity_for_menu.clone();
+            let entity_for_query = entity_for_menu.clone();
+            let entity_for_click = entity_for_menu.clone();
+            render_term_audio_sources_menu(
+                format!("draft-modal-term-audio-{draft_id}"),
+                sources_state,
+                selected_url,
+                move |window, cx| {
+                    entity_to_load.update(cx, |this, cx| {
+                        this.load_modal_term_audio_sources(window, cx);
+                    });
+                },
+                move |src, window, cx| {
+                    entity_for_query.update(cx, |this, cx| {
+                        this.query_modal_term_audio_source(src, window, cx);
+                    });
+                },
+                move |cand, window, cx| {
+                    entity_for_click.update(cx, |this, cx| {
+                        this.select_modal_term_audio_candidate(cand, window, cx);
+                    });
+                },
+                window,
+                cx,
+            )
+        })
+    };
 
     let word_card = h_flex()
         .w_full()
@@ -409,91 +489,158 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
                             .child(SharedString::from(display_reading.to_string())),
                     ),
             )
-        })
-        .when_some(term_audio_control, |el, ctrl| el.child(ctrl));
+        });
 
-    let deinflections_row = modal.parsed_entry.as_ref().and_then(|entry| {
-        let mut seen = FastHashSet::new();
-        let chains: Vec<String> = entry
-            .inflection_rule_chain_candidates
-            .iter()
-            .filter(|cand| !cand.inflection_rules.is_empty())
-            .map(|cand| {
-                cand.inflection_rules
-                    .iter()
-                    .map(|r| r.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" → ")
-            })
-            .filter(|chain| !chain.is_empty() && seen.insert(chain.clone()))
-            .collect();
-        if chains.is_empty() {
-            None
-        } else {
-            let mut row = h_flex().w_full().flex_wrap().items_center().gap_1();
-            for chain in chains {
-                row = row.child(inflection_tag(&chain));
-            }
-            Some(row)
-        }
-    });
+    let active_entry = if viewing_rev.is_some() {
+        modal.revision_parsed_entry.as_ref()
+    } else {
+        modal.parsed_entry.as_ref()
+    };
+    let active_doms = if viewing_rev.is_some() {
+        modal.revision_parsed_doms.as_ref()
+    } else {
+        modal.parsed_doms.as_ref()
+    };
+    let deinflections_row = active_entry.and_then(render_entry_deinflections);
 
     let mut media_sentence_row = h_flex().w_full().items_start().gap_3();
 
+    let has_term_audio = !display_term.trim().is_empty();
+    let term_audio_state = modal.term_audio_state;
+    let danger = cx.theme().danger;
+    let has_image = image_path.is_some();
+
     if let Some(img_path) = image_path.clone() {
-        let img_box = div()
+        let mut img_box = div()
             .relative()
             .w(px(240.0))
             .h(px(144.0))
             .flex_shrink_0()
-            .rounded_lg()
-            .overflow_hidden()
-            .border_1()
-            .border_color(border)
-            .bg(gpui_kit::black())
             .child(
-                img(img_path)
+                div()
                     .size_full()
-                    .object_fit(ObjectFit::Contain),
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(border)
+                    .bg(gpui_kit::black())
+                    .child(img(img_path).size_full().object_fit(ObjectFit::Contain)),
             );
+
+        if has_term_audio || audio_path.is_some() {
+            let mut overlay_row = h_flex().absolute().top_2().left_2().items_center().gap_1p5();
+
+            if has_term_audio {
+                let overlay_icon = match term_audio_state {
+                    TermAudioButtonState::Idle => {
+                        Icon::new(IconName::Play).text_color(gpui_kit::rgb(0xfafafa))
+                    }
+                    TermAudioButtonState::Loading => {
+                        Icon::new(IconName::LoaderCircle).text_color(primary)
+                    }
+                    TermAudioButtonState::Playing(_) => {
+                        Icon::new(IconName::Square).text_color(primary)
+                    }
+                    TermAudioButtonState::Unavailable => {
+                        Icon::new(IconName::Play).text_color(danger)
+                    }
+                };
+                let term_pill = div()
+                    .id("draft-modal-term-audio-overlay")
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(rgba(0x0f1117cc))
+                    .border_1()
+                    .border_color(rgba(0xffffff33))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0x0f1117f0)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_modal_term_audio(window, cx);
+                    }))
+                    .child(overlay_icon.small())
+                    .into_any_element();
+                overlay_row = overlay_row.child(wrap_term_audio_hover(term_pill));
+            }
+
+            if let Some(audio) = audio_path.clone() {
+                let sentence_pill = div()
+                    .id("draft-modal-audio-overlay")
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(rgba(0x0f1117cc))
+                    .border_1()
+                    .border_color(rgba(0xffffff33))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0x0f1117f0)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_modal_audio(audio.clone(), cx);
+                    }))
+                    .child(
+                        if is_playing {
+                            Icon::new(IconName::Square).text_color(primary)
+                        } else {
+                            Icon::new(IconName::Play).text_color(gpui_kit::rgb(0xfafafa))
+                        }
+                        .small(),
+                    );
+                overlay_row = overlay_row.child(sentence_pill);
+            }
+
+            img_box = img_box.child(overlay_row);
+        }
 
         media_sentence_row = media_sentence_row.child(img_box);
     }
 
-    let mut sentence_header = h_flex().items_center().gap_1p5();
-    if let Some(audio) = audio_path {
-        sentence_header = sentence_header.child(
-            Button::new("draft-modal-audio-btn")
-                .outline()
-                .xsmall()
-                .icon(if is_playing {
-                    Icon::new(IconName::Square).text_color(primary)
-                } else {
-                    Icon::new(IconName::Play).text_color(muted)
-                })
-                .tooltip(if is_playing {
-                    "Stop sentence audio"
-                } else {
-                    "Play sentence audio"
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_modal_audio(audio.clone(), cx);
-                })),
-        );
+    let mut sentence_col = v_flex().flex_1().min_w(px(0.0)).gap_1p5();
+    if !has_image && (has_term_audio || audio_path.is_some()) {
+        let mut audio_row = h_flex().items_center().gap_1p5();
+        if has_term_audio {
+            let term_btn = Button::new(ElementId::Name(
+                format!("draft-modal-term-audio-btn-{draft_id}").into(),
+            ))
+            .outline()
+            .xsmall()
+            .icon(term_audio_button_icon(term_audio_state, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_modal_term_audio(window, cx);
+            }))
+            .into_any_element();
+            audio_row = audio_row.child(wrap_term_audio_hover(term_btn));
+        }
+        if let Some(audio) = audio_path {
+            audio_row = audio_row.child(
+                Button::new("draft-modal-audio-btn")
+                    .outline()
+                    .xsmall()
+                    .icon(if is_playing {
+                        Icon::new(IconName::Square).text_color(primary)
+                    } else {
+                        Icon::new(IconName::Play).text_color(muted)
+                    })
+                    .tooltip(if is_playing {
+                        "Stop sentence audio"
+                    } else {
+                        "Play sentence audio"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_modal_audio(audio.clone(), cx);
+                    })),
+            );
+        }
+        sentence_col = sentence_col.child(audio_row);
     }
-    sentence_header = sentence_header.child(
-        div()
-            .text_xs()
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(muted)
-            .child("Sentence"),
-    );
 
-    let sentence_col = v_flex()
-        .flex_1()
-        .min_w(px(0.0))
-        .gap_1p5()
-        .child(sentence_header)
+    let sentence_col = sentence_col
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(muted)
+                .child("Sentence"),
+        )
         .child(if read_only {
             let is_empty = display_sentence.trim().is_empty();
             div()
@@ -526,85 +673,236 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         });
     });
 
-    let mut def_content = v_flex().w_full().gap_2();
-    if let Some(entry) = modal.parsed_entry.as_ref().filter(|e| !e.definitions.is_empty()) {
-        let parsed_defs = modal
-            .parsed_doms
-            .as_ref()
+    let picker_active = !read_only && modal.term_picker.is_some();
+    let def_content: AnyElement = if let (false, Some(picker)) = (read_only, modal.term_picker.as_ref()) {
+        let status_label = if picker.loading {
+            format!("Looking up \"{}\"…", picker.query)
+        } else if picker.entries.is_empty() {
+            format!("No dictionary matches for \"{}\"", picker.query)
+        } else {
+            let count = picker.entries.len();
+            let noun = if count == 1 { "match" } else { "matches" };
+            format!("{count} {noun} for \"{}\"", picker.query)
+        };
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pb_2()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(SharedString::from(status_label)),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("draft-modal-picker-keep-custom")
+                            .ghost()
+                            .xsmall()
+                            .label("Keep custom word")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_modal_custom_term(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("draft-modal-picker-revert")
+                            .outline()
+                            .xsmall()
+                            .label("Revert")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.revert_modal_term_picker(window, cx);
+                            })),
+                    ),
+            );
+
+        let mut col = v_flex().w_full().gap_2().child(header);
+        if picker.loading {
+            col = col.child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(Icon::new(IconName::LoaderCircle).small().text_color(primary))
+                    .child("Searching dictionaries…"),
+            );
+        } else if picker.entries.is_empty() {
+            col = col.child(
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Try another spelling, click \"Keep custom word\", or press Esc to revert."),
+            );
+        } else {
+            for (idx, entry) in picker.entries.iter().enumerate() {
+                let (hw_term, hw_reading) = entry
+                    .headwords
+                    .first()
+                    .map(|hw| (hw.term.as_str(), hw.reading.as_str()))
+                    .unwrap_or((picker.query.as_str(), ""));
+                let in_anki = view.draft_exists_in_anki(hw_term);
+                let is_expanded = picker.expanded_entries.contains(&idx);
+                let show_hw_reading = !hw_reading.is_empty() && hw_reading != hw_term;
+                let snippet = (!is_expanded)
+                    .then(|| entry_first_gloss_snippet(entry))
+                    .filter(|s| !s.is_empty());
+
+                let mut toggle_row = h_flex()
+                    .id(("draft-modal-picker-toggle", idx))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_modal_picker_entry(idx, cx);
+                    }))
+                    .child(
+                        Icon::new(if is_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(SharedString::from(hw_term.to_string())),
+                    );
+                if show_hw_reading {
+                    toggle_row = toggle_row.child(
+                        Tag::secondary()
+                            .small()
+                            .child(SharedString::from(hw_reading.to_string())),
+                    );
+                }
+                if in_anki {
+                    toggle_row = toggle_row
+                        .child(Tag::color(ColorName::Green).small().child("In Anki"));
+                }
+                if let Some(snippet) = snippet {
+                    toggle_row = toggle_row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(snippet)),
+                    );
+                }
+
+                let cand_header = h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(toggle_row)
+                    .child(
+                        Button::new(("draft-modal-picker-use", idx))
+                            .primary()
+                            .xsmall()
+                            .flex_shrink_0()
+                            .icon(Icon::new(IconName::Check))
+                            .label("Use")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_modal_picker_entry(idx, window, cx);
+                            })),
+                    );
+
+                let mut cand_card = v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if is_expanded { primary } else { border })
+                    .bg(bg)
+                    .child(cand_header);
+
+                if is_expanded {
+                    if let Some(inflections) = render_entry_deinflections(entry) {
+                        cand_card = cand_card.child(inflections);
+                    }
+                    let parsed_defs = picker
+                        .parsed_doms
+                        .as_ref()
+                        .and_then(|entries| entries.get(idx))
+                        .map(Vec::as_slice);
+                    cand_card = cand_card.child(render_entry_glossaries(
+                        &format!("draft-modal-pick-gloss-{}-{idx}", draft.id),
+                        entry,
+                        parsed_defs,
+                        &modal.stylesheets,
+                        &modal.expanded_details,
+                        on_link_click.clone(),
+                        on_toggle_detail.clone(),
+                        cx,
+                    ));
+                }
+
+                col = col.child(cand_card);
+            }
+        }
+
+        col.into_any_element()
+    } else if let Some(entry) = active_entry.filter(|e| !e.definitions.is_empty()) {
+        let parsed_defs = active_doms
             .and_then(|entries| entries.first())
             .map(Vec::as_slice);
-
-        for (def_idx, def) in entry.definitions.iter().enumerate() {
-            let dict_name = if def.dictionary_alias.is_empty() {
-                &def.dictionary
-            } else {
-                &def.dictionary_alias
-            };
-            let dict_stylesheet = modal.stylesheets.get(&def.dictionary).map(Arc::as_ref);
-            let parsed_groups = parsed_defs.and_then(|defs| defs.get(def_idx));
-
-            let mut gloss_col = v_flex().w_full().gap_1().pl_2();
-            for (g_idx, group) in def.entries.iter().enumerate() {
-                let base_id = format!("draft-modal-gloss-{}-{}-{}", draft.id, def_idx, g_idx);
-                let gloss_el = match parsed_groups.and_then(|groups| groups.get(g_idx)) {
-                    Some(parsed_dom) => render_styled_glossary_entry(
-                        base_id,
-                        group,
-                        parsed_dom,
-                        dict_stylesheet,
-                        false,
-                        &modal.expanded_details,
-                        on_link_click.clone(),
-                        on_toggle_detail.clone(),
-                        cx,
-                    ),
-                    None => render_glossary_entry(
-                        base_id,
-                        group,
-                        false,
-                        &modal.expanded_details,
-                        on_link_click.clone(),
-                        on_toggle_detail.clone(),
-                        cx,
-                    ),
-                };
-                gloss_col = gloss_col.child(gloss_el);
-            }
-
-            def_content = def_content.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(h_flex().items_center().gap_1().child(dictionary_tag(dict_name)))
-                    .child(gloss_col),
-            );
-        }
+        render_entry_glossaries(
+            &format!("draft-modal-gloss-{}", draft.id),
+            entry,
+            parsed_defs,
+            &modal.stylesheets,
+            &modal.expanded_details,
+            on_link_click,
+            on_toggle_detail,
+            cx,
+        )
     } else if !display_definition.trim().is_empty() {
-        def_content = def_content.child(
-            div()
-                .text_sm()
-                .text_color(fg)
-                .child(SharedString::from(display_definition.to_string())),
-        );
+        div()
+            .text_sm()
+            .text_color(fg)
+            .child(SharedString::from(display_definition.to_string()))
+            .into_any_element()
     } else {
-        def_content = def_content.child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child("No definition saved."),
-        );
-    }
+        div()
+            .text_xs()
+            .text_color(muted)
+            .child("No definition saved.")
+            .into_any_element()
+    };
 
     let def_card = div()
         .id("draft-modal-def-scroll")
         .w_full()
         .flex_1()
         .min_h(px(110.0))
-        .max_h(px(230.0))
+        .max_h(if picker_active { px(280.0) } else { px(230.0) })
         .p_3()
         .rounded_lg()
         .border_1()
-        .border_color(border)
+        .border_color(if picker_active { primary } else { border })
         .bg(secondary)
         .overflow_y_scrollbar()
         .child(def_content);
@@ -647,6 +945,8 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         }
     } else if modal.is_deleted {
         "Deleted note — restore to Drafts to edit or push"
+    } else if picker_active {
+        "Pick a definition to replace this note's word, or Revert to cancel"
     } else {
         "Changes save automatically"
     };
@@ -848,14 +1148,18 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         .justify_center()
         .bg(gpui_kit::black().opacity(0.55))
         .track_focus(&modal.focus_handle)
-        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             if ev.keystroke.key.eq_ignore_ascii_case("escape")
                 && !ev.keystroke.modifiers.platform
                 && !ev.keystroke.modifiers.control
                 && !ev.keystroke.modifiers.alt
             {
                 cx.stop_propagation();
-                this.close_draft_modal(cx);
+                if this.modal.as_ref().is_some_and(|m| m.term_picker.is_some()) {
+                    this.revert_modal_term_picker(window, cx);
+                } else {
+                    this.close_draft_modal(cx);
+                }
             }
         }))
         .on_mouse_down(
