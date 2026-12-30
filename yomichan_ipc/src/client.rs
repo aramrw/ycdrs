@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use crate::anchor::PopupAnchor;
 use crate::protocol::{
-    AnkiNoteMatch, CardUpdated, DraftNotePayload, HoverMatch, IpcError, IpcRequest, IpcResponse,
-    IpcResult, UiActionContext, UiActionDescriptor, UpdateLastCardTarget,
+    AnkiNoteMatch, CardUpdated, DraftNotePayload, ExtensionPopupState, HoverMatch, IpcError,
+    IpcRequest, IpcResponse, IpcResult, UiActionContext, UiActionDescriptor, UpdateLastCardTarget,
 };
 use crate::transport::send_ndjson_request;
 
@@ -288,6 +288,34 @@ impl IpcClient {
             IpcResponse::Error { message } => Err(IpcError::Remote(message)),
             other => Err(IpcError::UnexpectedResponse(format!(
                 "unexpected invoke_ui_action response: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn get_extension_popup_state(&self) -> IpcResult<ExtensionPopupState> {
+        match self.send(&IpcRequest::GetExtensionPopupState)? {
+            IpcResponse::ExtensionPopupState {
+                open,
+                pinned,
+                active,
+            } => Ok(ExtensionPopupState {
+                open,
+                pinned,
+                active,
+            }),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected get_extension_popup_state response: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn append_pinned_popup_text(&self, text: impl Into<String>) -> IpcResult<bool> {
+        match self.send(&IpcRequest::AppendPinnedPopupText { text: text.into() })? {
+            IpcResponse::PopupUpdated { updated } => Ok(updated),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected append_pinned_popup_text response: {other:?}"
             ))),
         }
     }

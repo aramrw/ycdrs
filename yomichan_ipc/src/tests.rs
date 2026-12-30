@@ -7,9 +7,10 @@ use yomichan_rs::TermDictionaryEntry;
 
 use super::{
     AnkiNoteMatch, CardUpdated, DraftNotePayload, ExtensionActionRequest, ExtensionActionResponse,
-    ExtensionActionServer, HoverMatch, IpcClient, IpcRequest, IpcResponse, IpcServer, PopupAnchor,
-    SLOT_SEARCH_HEADER, SLOT_SENTENCE_TOOLBAR, UiActionContext, UiActionDescriptor,
-    UpdateLastCardTarget, compute_popup_origin, compute_popup_origin_below, send_extension_action,
+    ExtensionActionServer, ExtensionPopupState, HoverMatch, IpcClient, IpcRequest, IpcResponse,
+    IpcServer, PopupAnchor, SLOT_SEARCH_HEADER, SLOT_SENTENCE_TOOLBAR, UiActionContext,
+    UiActionDescriptor, UpdateLastCardTarget, compute_popup_origin, compute_popup_origin_below,
+    send_extension_action,
 };
 
 #[test]
@@ -102,6 +103,15 @@ fn tcp_ipc_roundtrip_and_invalid_json() {
         IpcRequest::ListUiActions { .. } => IpcResponse::UiActions {
             actions: Vec::new(),
         },
+        IpcRequest::GetExtensionPopupState => IpcResponse::ExtensionPopupState {
+            open: true,
+            pinned: true,
+            active: false,
+        },
+        IpcRequest::AppendPinnedPopupText { text } => {
+            assert_eq!(text, "und dann ging er.");
+            IpcResponse::PopupUpdated { updated: true }
+        }
         IpcRequest::FindAnkiNotes { .. } => IpcResponse::AnkiNotesFound {
             notes: Vec::new(),
         },
@@ -244,6 +254,21 @@ fn tcp_ipc_roundtrip_and_invalid_json() {
     client.hide_popup().expect("hide forced");
     assert!(!client.set_popup_suspended(true).expect("suspend popup"));
     assert!(client.set_popup_suspended(false).expect("restore popup"));
+    assert_eq!(
+        client
+            .get_extension_popup_state()
+            .expect("get_extension_popup_state"),
+        ExtensionPopupState {
+            open: true,
+            pinned: true,
+            active: false,
+        }
+    );
+    assert!(
+        client
+            .append_pinned_popup_text("und dann ging er.")
+            .expect("append_pinned_popup_text")
+    );
 
     match client.lookup("schaffen", None).expect("lookup") {
         IpcResponse::LookupResult { entries, .. } => {
@@ -418,6 +443,14 @@ fn ui_actions_and_extension_action_server_roundtrip() {
                 ExtensionActionRequest::SetPopupSuspended { suspended } => {
                     ExtensionActionResponse::PopupVisibility { active: !suspended }
                 }
+                ExtensionActionRequest::GetPopupState => ExtensionActionResponse::PopupState {
+                    open: true,
+                    pinned: true,
+                    active: false,
+                },
+                ExtensionActionRequest::AppendPopupText { .. } => {
+                    ExtensionActionResponse::PopupUpdated { updated: true }
+                }
                 _ => ExtensionActionResponse::Ok,
             }
         }),
@@ -463,6 +496,41 @@ fn ui_actions_and_extension_action_server_roundtrip() {
                         IpcResponse::Error { message }
                     }
                     Ok(_) => IpcResponse::Ok,
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::GetExtensionPopupState => {
+                match send_extension_action(&endpoint, &ExtensionActionRequest::GetPopupState) {
+                    Ok(ExtensionActionResponse::PopupState {
+                        open,
+                        pinned,
+                        active,
+                    }) => IpcResponse::ExtensionPopupState {
+                        open,
+                        pinned,
+                        active,
+                    },
+                    Ok(_) => IpcResponse::ExtensionPopupState {
+                        open: false,
+                        pinned: false,
+                        active: false,
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::AppendPinnedPopupText { text } => {
+                match send_extension_action(
+                    &endpoint,
+                    &ExtensionActionRequest::AppendPopupText { text },
+                ) {
+                    Ok(ExtensionActionResponse::PopupUpdated { updated }) => {
+                        IpcResponse::PopupUpdated { updated }
+                    }
+                    Ok(_) => IpcResponse::PopupUpdated { updated: false },
                     Err(err) => IpcResponse::Error {
                         message: err.to_string(),
                     },
@@ -533,6 +601,21 @@ fn ui_actions_and_extension_action_server_roundtrip() {
         .expect("suspend popup"),
         ExtensionActionResponse::PopupVisibility { active: false }
     ));
+    assert_eq!(
+        client
+            .get_extension_popup_state()
+            .expect("get_extension_popup_state through host"),
+        ExtensionPopupState {
+            open: true,
+            pinned: true,
+            active: false,
+        }
+    );
+    assert!(
+        client
+            .append_pinned_popup_text("weil es regnet.")
+            .expect("append_pinned_popup_text through host")
+    );
     send_extension_action(
         &ext_server.local_addr().to_string(),
         &ExtensionActionRequest::Shutdown,
@@ -554,7 +637,12 @@ fn ui_actions_and_extension_action_server_roundtrip() {
         seen[4],
         ExtensionActionRequest::SetPopupSuspended { suspended: true }
     ));
-    assert!(matches!(seen[5], ExtensionActionRequest::Shutdown));
+    assert!(matches!(seen[5], ExtensionActionRequest::GetPopupState));
+    assert!(matches!(
+        &seen[6],
+        ExtensionActionRequest::AppendPopupText { text } if text == "weil es regnet."
+    ));
+    assert!(matches!(seen[7], ExtensionActionRequest::Shutdown));
 
     client
         .unregister_ui_actions("yomichan-ollama")

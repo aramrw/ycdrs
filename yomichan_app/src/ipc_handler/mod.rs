@@ -232,6 +232,26 @@ impl IpcContext {
                     Err(message) => IpcResponse::Error { message },
                 }
             }
+            IpcRequest::GetExtensionPopupState => {
+                let prev_version = self.ui_actions.version();
+                let state = self.ui_actions.extension_popup_state();
+                if self.ui_actions.version() != prev_version {
+                    let _ = self.ui_tx.send(HostUiEvent::UiActionsChanged);
+                }
+                IpcResponse::ExtensionPopupState {
+                    open: state.open,
+                    pinned: state.pinned,
+                    active: state.active,
+                }
+            }
+            IpcRequest::AppendPinnedPopupText { text } => {
+                let prev_version = self.ui_actions.version();
+                let updated = self.ui_actions.append_pinned_popup_text(text);
+                if self.ui_actions.version() != prev_version {
+                    let _ = self.ui_tx.send(HostUiEvent::UiActionsChanged);
+                }
+                IpcResponse::PopupUpdated { updated }
+            }
         }
     }
 }
