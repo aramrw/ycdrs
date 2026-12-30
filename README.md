@@ -1,5 +1,9 @@
 # ycdrs
 
+[![yomichan_app](https://img.shields.io/crates/v/yomichan_app.svg?label=yomichan_app)](https://crates.io/crates/yomichan_app)
+[![yomichan_gpui](https://img.shields.io/crates/v/yomichan_gpui.svg?label=yomichan_gpui)](https://crates.io/crates/yomichan_gpui)
+[![yomichan_ipc](https://img.shields.io/crates/v/yomichan_ipc.svg?label=yomichan_ipc)](https://crates.io/crates/yomichan_ipc)
+
 A pure-Rust, GPU-accelerated ([`GPUI`](https://www.gpui.rs/)) dictionary app built on [`yomichan_rs`](https://github.com/aramrw/yomichan_rs), and it can be extended by other programs over local IPC.
 
 <img src="assets/search.png" height="60%" width="60%"></img>

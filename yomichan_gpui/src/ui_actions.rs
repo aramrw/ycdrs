@@ -3,8 +3,8 @@ use std::sync::Arc;
 use gpui_kit::{Global, assets::IconName};
 use parking_lot::Mutex;
 use yomichan_ipc::{
-    ExtensionActionRequest, ExtensionActionResponse, UiActionContext, UiActionDescriptor,
-    send_extension_action,
+    ExtensionActionRequest, ExtensionActionResponse, ExtensionPopupState, UiActionContext,
+    UiActionDescriptor, send_extension_action,
 };
 use yomichan_rs::TermDictionaryEntry;
 
@@ -160,7 +160,9 @@ impl SharedUiActionRegistry {
             Ok(
                 ExtensionActionResponse::Ok
                 | ExtensionActionResponse::Pong
-                | ExtensionActionResponse::PopupVisibility { .. },
+                | ExtensionActionResponse::PopupVisibility { .. }
+                | ExtensionActionResponse::PopupState { .. }
+                | ExtensionActionResponse::PopupUpdated { .. },
             ) => Ok(()),
             Ok(ExtensionActionResponse::Error { message }) => Err(message),
             Err(err) => {
@@ -234,6 +236,52 @@ impl SharedUiActionRegistry {
         any_active
     }
 
+    pub fn extension_popup_state(&self) -> ExtensionPopupState {
+        let endpoints = self.all_endpoints();
+        let mut state = ExtensionPopupState::default();
+        for endpoint in endpoints {
+            match send_extension_action(&endpoint, &ExtensionActionRequest::GetPopupState) {
+                Ok(ExtensionActionResponse::PopupState {
+                    open,
+                    pinned,
+                    active,
+                }) => {
+                    state.open |= open;
+                    state.pinned |= pinned;
+                    state.active |= active;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.prune_endpoint(&endpoint);
+                }
+            }
+        }
+        state
+    }
+
+    pub fn append_pinned_popup_text(&self, text: String) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let endpoints = self.all_endpoints();
+        let mut any_updated = false;
+        for endpoint in endpoints {
+            match send_extension_action(
+                &endpoint,
+                &ExtensionActionRequest::AppendPopupText { text: text.clone() },
+            ) {
+                Ok(ExtensionActionResponse::PopupUpdated { updated: true }) => {
+                    any_updated = true;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.prune_endpoint(&endpoint);
+                }
+            }
+        }
+        any_updated
+    }
+
     pub fn broadcast_shutdown(&self) {
         let endpoints = self.all_endpoints();
         for endpoint in endpoints {
@@ -244,7 +292,13 @@ impl SharedUiActionRegistry {
 
 #[cfg(test)]
 mod tests {
-    use yomichan_ipc::{SLOT_POPUP_HEADER, SLOT_SEARCH_HEADER, UiActionContext, UiActionDescriptor};
+    use std::sync::{Arc, Mutex};
+
+    use yomichan_ipc::{
+        ExtensionActionRequest, ExtensionActionResponse, ExtensionActionServer,
+        ExtensionPopupState, SLOT_POPUP_HEADER, SLOT_SEARCH_HEADER, UiActionContext,
+        UiActionDescriptor,
+    };
 
     use super::{SharedUiActionRegistry, resolve_icon_name};
 
@@ -325,5 +379,73 @@ mod tests {
         assert_eq!(reg.list(None).len(), 1);
         reg.unregister("ext-b");
         assert!(reg.list(None).is_empty());
+    }
+
+    #[test]
+    fn queries_popup_state_and_appends_text() {
+        let appended: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let appended_srv = appended.clone();
+        let ext_srv = ExtensionActionServer::start(
+            "127.0.0.1:0",
+            Arc::new(move |req| match req {
+                ExtensionActionRequest::GetPopupState => ExtensionActionResponse::PopupState {
+                    open: true,
+                    pinned: true,
+                    active: false,
+                },
+                ExtensionActionRequest::AppendPopupText { text } => {
+                    appended_srv.lock().unwrap().push(text);
+                    ExtensionActionResponse::PopupUpdated { updated: true }
+                }
+                _ => ExtensionActionResponse::Ok,
+            }),
+        )
+        .expect("start mock extension server");
+
+        let legacy_srv = ExtensionActionServer::start(
+            "127.0.0.1:0",
+            Arc::new(|_| ExtensionActionResponse::Ok),
+        )
+        .expect("start legacy mock extension server");
+
+        let reg = SharedUiActionRegistry::new();
+        reg.register(
+            "ext-ollama".to_string(),
+            vec![UiActionDescriptor {
+                id: "ollama.open".to_string(),
+                extension_id: "ext-ollama".to_string(),
+                label: None,
+                icon: None,
+                tooltip: None,
+                slots: vec![SLOT_SEARCH_HEADER.to_string()],
+                endpoint: ext_srv.local_addr().to_string(),
+                order: 0,
+            }],
+        );
+        reg.register(
+            "ext-legacy".to_string(),
+            vec![UiActionDescriptor {
+                id: "legacy.open".to_string(),
+                extension_id: "ext-legacy".to_string(),
+                label: None,
+                icon: None,
+                tooltip: None,
+                slots: vec![SLOT_SEARCH_HEADER.to_string()],
+                endpoint: legacy_srv.local_addr().to_string(),
+                order: 1,
+            }],
+        );
+
+        assert_eq!(
+            reg.extension_popup_state(),
+            ExtensionPopupState {
+                open: true,
+                pinned: true,
+                active: false,
+            }
+        );
+        assert!(!reg.append_pinned_popup_text("   ".to_string()));
+        assert!(reg.append_pinned_popup_text("dass es stimmt.".to_string()));
+        assert_eq!(*appended.lock().unwrap(), vec!["dass es stimmt.".to_string()]);
     }
 }

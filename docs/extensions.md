@@ -79,10 +79,14 @@ Newline-delimited JSON over `127.0.0.1:19633` (`YOMICHAN_IPC_ADDR`):
 | `unregister_ui_actions` | `extension_id` | `ok` |
 | `list_ui_actions` | `slot?` (`"search.header"`, `"popup.header"`, `"sentence.toolbar"`) | `ui_actions` (`actions`) |
 | `invoke_ui_action` | `context` (`UiActionContext`) | `ok` |
+| `get_extension_popup_state` | — | `extension_popup_state` (`open`, `pinned`, `active`) |
+| `append_pinned_popup_text` | `text` | `popup_updated` (`updated`) |
 
 ### Dynamic UI Action Slots
 
 Extensions can run a loopback `yomichan_ipc::ExtensionActionServer` and register `UiActionDescriptor` buttons into named host slots (`search.header`, `popup.header`, `sentence.toolbar`). Clicking a slot button invokes the extension's endpoint with `UiActionContext` (`text`, `target`, `source_lang`, `profile`, `definition_hint`, `anchor`, `auto_pin`).
+
+Extensions with floating popups can also handle `get_popup_state` (returning `popup_state` with `open`, `pinned`, `active`) and `append_popup_text` (returning `popup_updated` with `updated`). External hosts such as `yomichan-mpv` use these through `yomichan-app` so `Shift+→` can append the next subtitle line to a pinned popup and re-run it without coupling extensions directly.
 
 Rust extensions can use `yomichan_ipc::IpcClient` directly:
 

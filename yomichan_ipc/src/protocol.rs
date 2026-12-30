@@ -138,6 +138,17 @@ pub enum UpdateLastCardTarget {
     Anki,
 }
 
+/// Aggregated open/pinned/active state across extension popups registered in the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionPopupState {
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// Request message sent over `yomichan_ipc`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -218,6 +229,10 @@ pub enum IpcRequest {
     InvokeUiAction {
         context: UiActionContext,
     },
+    GetExtensionPopupState,
+    AppendPinnedPopupText {
+        text: String,
+    },
 }
 
 /// Response message returned by `yomichan_ipc`.
@@ -263,6 +278,14 @@ pub enum IpcResponse {
         #[serde(default)]
         actions: Vec<UiActionDescriptor>,
     },
+    ExtensionPopupState {
+        open: bool,
+        pinned: bool,
+        active: bool,
+    },
+    PopupUpdated {
+        updated: bool,
+    },
     Error {
         message: String,
     },
@@ -284,6 +307,10 @@ pub enum ExtensionActionRequest {
     SetPopupSuspended {
         suspended: bool,
     },
+    GetPopupState,
+    AppendPopupText {
+        text: String,
+    },
     ProfileChanged {
         profile: String,
         language: String,
@@ -298,5 +325,11 @@ pub enum ExtensionActionResponse {
     Pong,
     Ok,
     PopupVisibility { active: bool },
+    PopupState {
+        open: bool,
+        pinned: bool,
+        active: bool,
+    },
+    PopupUpdated { updated: bool },
     Error { message: String },
 }

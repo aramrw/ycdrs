@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/aramrw/ycdrs"
+readme = "../README.md"
 description = "Lean core pure-Rust GPUI dictionary host with Anki drafts, dictionary management, and TCP IPC extension server"
 
 [[bin]]
@@ -12,9 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
-yomichan_gpui = { path = "../yomichan_gpui" }
-yomichan_ipc = { path = "../yomichan_ipc" }
-yomichan_rs = { path = "../../yomichan_rs", features = ["anki", "audio"] }
+yomichan_gpui = { version = "0.1.0", path = "../yomichan_gpui" }
+yomichan_ipc = { version = "0.1.0", path = "../yomichan_ipc" }
+yomichan_rs = { version = "0.1.0", path = "../../yomichan_rs", features = ["anki", "audio"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 mimalloc = "0.1"
