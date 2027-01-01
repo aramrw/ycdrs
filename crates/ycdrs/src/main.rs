@@ -132,7 +132,7 @@ fn main() -> anyhow::Result<()> {
     app.run(move |cx| {
         app_icon::set_macos_dock_icon();
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        ycdrs_ui::apply_sharp_theme(ThemeMode::Dark, cx);
         Theme::global_mut(cx).notification.placement = gpui_kit::Anchor::BottomRight;
         cx.set_global(ycd.clone());
         cx.set_global(drafts.clone());
@@ -174,13 +174,13 @@ fn main() -> anyhow::Result<()> {
         {
             let main_slot = window_host.slot.clone();
             let popup_c = window_host.popup.clone();
-            cx.on_window_closed(move |_cx, closed_id| {
+            cx.on_window_closed(move |cx, closed_id| {
                 if let Ok(mut guard) = main_slot.try_borrow_mut() {
                     if guard.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
                         *guard = None;
                     }
                 }
-                popup_c.on_window_closed(closed_id);
+                popup_c.on_window_closed(closed_id, cx);
             })
             .detach();
         }

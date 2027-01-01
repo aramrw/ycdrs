@@ -19,11 +19,11 @@ use clap::Parser;
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Entity, KeyBinding, Point, Size, Styled as _,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    component::{Theme, ThemeMode},
+    component::ThemeMode,
     px,
 };
 use tracing_subscriber::EnvFilter;
-use ycdrs_ext_ui::activate_app;
+use ycdrs_ext_ui::{activate_app, apply_sharp_theme};
 use ycdrs_ipc::{
     ExtensionAction, ExtensionMode, ExternalExtensionManifest, IpcClient, default_ipc_addr,
     install_current_exe_manifest,
@@ -107,7 +107,7 @@ fn run_config_only(socket: PathBuf, auto_hover: bool) {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        apply_sharp_theme(ThemeMode::Dark, cx);
 
         cx.on_window_closed(|cx, _| {
             cx.quit();
@@ -500,7 +500,7 @@ fn main() -> anyhow::Result<()> {
 
     app.run(move |cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        apply_sharp_theme(ThemeMode::Dark, cx);
         cx.bind_keys([
             KeyBinding::new("escape", DismissPopup, Some("MpvOverlay")),
             KeyBinding::new("cmd-k", OpenSearchWindow, Some("MpvOverlay")),

@@ -90,6 +90,7 @@ pub(crate) fn spawn_ui_event_loop(
                 match ev {
                     HostUiEvent::OpenSearch { query, focus } => {
                         let _ = cx.update(|cx| {
+                            host.popup.clear_last_selected();
                             if let Some((handle, entity)) = host.open_or_focus(focus, cx) {
                                 let _ = handle.update(cx, |_, window, cx| {
                                     entity.update(cx, |shell, cx| {
@@ -129,6 +130,7 @@ pub(crate) fn spawn_ui_event_loop(
                                     cx,
                                 );
                             } else {
+                                host.popup.clear_last_selected();
                                 let existing = host.slot.borrow().clone();
                                 if let Some((handle, entity)) = existing {
                                     let _ = handle.update(cx, |_, window, cx| {

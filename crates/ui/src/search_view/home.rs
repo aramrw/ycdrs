@@ -50,7 +50,6 @@ fn render_clipboard_banner(view: &SearchView, cx: &mut Context<SearchView>) -> O
             .items_center()
             .justify_between()
             .gap_3()
-            .rounded_md()
             .border_1()
             .border_color(border)
             .bg(secondary)
@@ -108,15 +107,15 @@ fn render_recent_card(
     let badge: Option<AnyElement> = if in_anki {
         Some(
             h_flex()
+                .flex_shrink_0()
                 .items_center()
                 .gap_1()
                 .px_2()
                 .py_0p5()
-                .rounded_sm()
                 .bg(rgba(0x143326ff))
                 .border_1()
                 .border_color(rgba(0x1f5c3dff))
-                .child(div().size(px(6.0)).rounded_full().bg(success))
+                .child(div().size(px(6.0)).bg(success))
                 .child(
                     div()
                         .text_xs()
@@ -129,9 +128,9 @@ fn render_recent_card(
     } else if in_drafts {
         Some(
             div()
+                .flex_shrink_0()
                 .px_2()
                 .py_0p5()
-                .rounded_sm()
                 .bg(hover_bg)
                 .border_1()
                 .border_color(border)
@@ -145,11 +144,13 @@ fn render_recent_card(
     };
 
     let mut top_left = h_flex()
+        .flex_1()
         .items_baseline()
         .gap_1p5()
         .min_w(px(0.0))
         .child(
             div()
+                .min_w(px(0.0))
                 .text_sm()
                 .font_weight(gpui_kit::FontWeight::BOLD)
                 .text_color(fg)
@@ -181,10 +182,11 @@ fn render_recent_card(
     let mut card = v_flex()
         .id(("recent-lookup-card", idx))
         .w_full()
-        .px_3p5()
-        .py_2p5()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .px_3()
+        .py_2()
         .gap_1()
-        .rounded_md()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -198,6 +200,8 @@ fn render_recent_card(
     if !item.gloss.is_empty() {
         card = card.child(
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .text_xs()
                 .text_color(muted)
                 .truncate()
@@ -222,7 +226,6 @@ fn render_kpi_card(
         .px_3()
         .py_2p5()
         .gap_1()
-        .rounded_md()
         .border_1()
         .border_color(border_tint)
         .bg(bg_tint)
@@ -267,7 +270,6 @@ fn render_weekly_chart(
                     div()
                         .w_full()
                         .h(px(bar_h))
-                        .rounded_t_sm()
                         .bg(rgba(0x1f3a4bff))
                         .border_1()
                         .border_color(rgba(0x2f5a73ff)),
@@ -280,7 +282,6 @@ fn render_weekly_chart(
         .w_full()
         .p_3p5()
         .gap_2()
-        .rounded_md()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -334,7 +335,6 @@ fn render_heatmap_card(
                 div()
                     .w(px(10.0))
                     .h(px(10.0))
-                    .rounded(px(2.0))
                     .bg(github_heatmap_color(level)),
             );
         }
@@ -359,7 +359,6 @@ fn render_heatmap_card(
             div()
                 .w(px(9.0))
                 .h(px(9.0))
-                .rounded(px(2.0))
                 .bg(github_heatmap_color(level)),
         );
     }
@@ -375,7 +374,6 @@ fn render_heatmap_card(
         .w_full()
         .p_3p5()
         .gap_2p5()
-        .rounded_md()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -509,7 +507,6 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
             div()
                 .w_full()
                 .p_4()
-                .rounded_md()
                 .border_1()
                 .border_color(border)
                 .bg(secondary)
@@ -520,6 +517,7 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
                 )),
         );
     } else {
+        let mut grid = div().grid().grid_cols(2).w_full().gap_2();
         for (idx, item) in recent_items.iter().enumerate() {
             let key = item.term.trim().to_lowercase();
             let in_anki = anki_terms
@@ -528,9 +526,9 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
             let in_drafts = drafted_terms
                 .as_ref()
                 .is_some_and(|set| set.contains(&key));
-            recent_list =
-                recent_list.child(render_recent_card(idx, item, in_anki, in_drafts, cx));
+            grid = grid.child(render_recent_card(idx, item, in_anki, in_drafts, cx));
         }
+        recent_list = recent_list.child(grid);
     }
 
     let left_col = v_flex()

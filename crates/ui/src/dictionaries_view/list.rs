@@ -39,7 +39,6 @@ pub fn render_import_progress(
         .w_full()
         .gap_1p5()
         .p_3()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -66,19 +65,15 @@ pub fn render_import_progress(
         .into_any_element()
 }
 
-fn flush_row(list: gpui_kit::Div, pending: &mut Vec<AnyElement>) -> gpui_kit::Div {
+fn flush_grid(list: gpui_kit::Div, pending: &mut Vec<AnyElement>) -> gpui_kit::Div {
     if pending.is_empty() {
         return list;
     }
-    let mut row = h_flex().w_full().gap_3();
-    let single = pending.len() == 1;
+    let mut grid = div().grid().grid_cols(2).w_full().gap_x_3().gap_y_2p5();
     for el in pending.drain(..) {
-        row = row.child(el);
+        grid = grid.child(el);
     }
-    if single {
-        row = row.child(div().flex_1());
-    }
-    list.child(row)
+    list.child(grid)
 }
 
 /// Renders the installed dictionaries and persistent collapsible groups in a
@@ -98,7 +93,6 @@ pub fn render_dict_list(
             .child(
                 div()
                     .p_4()
-                    .rounded_lg()
                     .border_1()
                     .border_color(border)
                     .bg(secondary)
@@ -134,30 +128,24 @@ pub fn render_dict_list(
         .map(|(idx, g)| (g.id.as_str(), (idx, g)))
         .collect();
 
-    let mut pending_row: Vec<AnyElement> = Vec::with_capacity(2);
+    let mut pending_cards: Vec<AnyElement> = Vec::new();
 
     for slot in &view.slots {
         match slot {
             TopSlot::Single(title) => {
                 if let Some(&(orig_idx, summary)) = summary_map.get(title.as_str()) {
                     let rank = rank_map.get(title.as_str()).copied().unwrap_or(orig_idx + 1);
-                    pending_row.push(render_dict_card(view, orig_idx, summary, None, rank, cx));
-                    if pending_row.len() == 2 {
-                        list = flush_row(list, &mut pending_row);
-                    }
+                    pending_cards.push(render_dict_card(view, orig_idx, summary, None, rank, cx));
                 }
             }
             TopSlot::Group(gid) => {
                 if let Some(&(group_idx, group)) = group_map.get(gid.as_str()) {
                     if group.collapsed {
-                        pending_row.push(render_folded_group_card(
+                        pending_cards.push(render_folded_group_card(
                             view, group_idx, group, &rank_map, cx,
                         ));
-                        if pending_row.len() == 2 {
-                            list = flush_row(list, &mut pending_row);
-                        }
                     } else {
-                        list = flush_row(list, &mut pending_row);
+                        list = flush_grid(list, &mut pending_cards);
                         list = list.child(render_unfolded_group_section(
                             view,
                             group_idx,
@@ -172,6 +160,6 @@ pub fn render_dict_list(
         }
     }
 
-    list = flush_row(list, &mut pending_row);
+    list = flush_grid(list, &mut pending_cards);
     list.into_any_element()
 }

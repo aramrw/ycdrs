@@ -36,7 +36,6 @@ fn render_expanding_outline(
         .bottom(offset)
         .left(offset)
         .right(offset)
-        .rounded(px(12.0))
         .border_2()
         .border_color(primary)
         .bg(primary.opacity(0.08 * progress))
@@ -47,7 +46,6 @@ fn render_expanding_outline(
                 .right(px(8.0))
                 .px_2()
                 .py_0p5()
-                .rounded_full()
                 .bg(primary)
                 .text_xs()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -64,7 +62,6 @@ fn render_vertical_insert_bar(side: InsertSide, cx: &App) -> AnyElement {
         .top(px(2.0))
         .bottom(px(2.0))
         .w(px(3.0))
-        .rounded_full()
         .bg(primary);
 
     match side {
@@ -108,13 +105,12 @@ pub fn render_dict_card(
     let mut card = h_flex()
         .id(("dict-card", idx))
         .relative()
-        .flex_1()
+        .w_full()
         .min_w(px(0.0))
         .items_center()
         .justify_between()
         .gap_3()
         .p_2p5()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -157,7 +153,7 @@ pub fn render_dict_card(
                 .items_center()
                 .gap_2()
                 .min_w(px(0.0))
-                .child(Icon::new(IconName::GripVertical).small().text_color(muted))
+                .child(Icon::new(IconName::GripVertical).small().flex_shrink_0().text_color(muted))
                 .child(
                     v_flex()
                         .flex_1()
@@ -165,17 +161,20 @@ pub fn render_dict_card(
                         .min_w(px(0.0))
                         .child(
                             h_flex()
+                                .w_full()
                                 .items_center()
                                 .gap_1p5()
                                 .min_w(px(0.0))
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_xs()
                                         .text_color(muted)
                                         .child(SharedString::from(format!("#{priority_rank}"))),
                                 )
                                 .child(
                                     div()
+                                        .min_w(px(0.0))
                                         .text_sm()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(fg)
@@ -185,6 +184,7 @@ pub fn render_dict_card(
                                 .child(
                                     Tag::secondary()
                                         .small()
+                                        .flex_shrink_0()
                                         .child(SharedString::from(summary.revision.clone())),
                                 ),
                         )
@@ -207,6 +207,7 @@ pub fn render_dict_card(
         )
         .child(
             h_flex()
+                .flex_shrink_0()
                 .items_center()
                 .gap_2()
                 .child(
@@ -224,7 +225,7 @@ pub fn render_dict_card(
                         .outline()
                         .xsmall()
                         .icon(Icon::new(IconName::Trash))
-                        .label("Remove")
+                        .tooltip("Remove dictionary")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.remove_dictionary(title_for_remove.clone(), window, cx);
                         })),
@@ -303,7 +304,6 @@ pub fn render_folded_group_card(
                 .max_w(px(100.0))
                 .px_1p5()
                 .py_0p5()
-                .rounded_sm()
                 .bg(cx.theme().background)
                 .border_1()
                 .border_color(border)
@@ -325,13 +325,12 @@ pub fn render_folded_group_card(
     let mut card = h_flex()
         .id(("dict-group-card", group_idx))
         .relative()
-        .flex_1()
+        .w_full()
         .min_w(px(0.0))
         .items_center()
         .justify_between()
         .gap_3()
         .p_2p5()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -359,8 +358,8 @@ pub fn render_folded_group_card(
                 .items_center()
                 .gap_2()
                 .min_w(px(0.0))
-                .child(Icon::new(IconName::GripVertical).small().text_color(muted))
-                .child(Icon::new(IconName::Folder).small().text_color(primary))
+                .child(Icon::new(IconName::GripVertical).small().flex_shrink_0().text_color(muted))
+                .child(Icon::new(IconName::Folder).small().flex_shrink_0().text_color(primary))
                 .child(
                     v_flex()
                         .flex_1()
@@ -368,12 +367,14 @@ pub fn render_folded_group_card(
                         .min_w(px(0.0))
                         .child(
                             h_flex()
+                                .w_full()
                                 .items_center()
                                 .gap_1p5()
                                 .min_w(px(0.0))
                                 .when(!rank_label.is_empty(), |el| {
                                     el.child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_xs()
                                             .text_color(muted)
                                             .child(SharedString::from(rank_label.clone())),
@@ -381,6 +382,7 @@ pub fn render_folded_group_card(
                                 })
                                 .child(
                                     div()
+                                        .min_w(px(0.0))
                                         .text_sm()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(fg)
@@ -390,6 +392,7 @@ pub fn render_folded_group_card(
                                 .child(
                                     Tag::color(ColorName::Blue)
                                         .small()
+                                        .flex_shrink_0()
                                         .child(SharedString::from(format!(
                                             "{enabled_count}/{total}"
                                         ))),
@@ -402,6 +405,7 @@ pub fn render_folded_group_card(
             Button::new(("group-unfold", group_idx))
                 .ghost()
                 .xsmall()
+                .flex_shrink_0()
                 .icon(Icon::new(IconName::ChevronRight))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -470,7 +474,6 @@ pub fn render_unfolded_group_section(
         .gap_2()
         .px_1()
         .py_0p5()
-        .rounded_md()
         .cursor_grab()
         .on_drag(
             TopLevelDrag::Group {
@@ -574,30 +577,22 @@ pub fn render_unfolded_group_section(
         })
         .collect();
 
-    let mut body = v_flex().w_full().gap_2();
-    for pair in member_entries.chunks(2) {
-        let mut row = h_flex().w_full().gap_3();
-        for &(orig_idx, summary, rank) in pair {
-            row = row.child(render_dict_card(
-                view,
-                orig_idx,
-                summary,
-                Some(&gid),
-                rank,
-                cx,
-            ));
-        }
-        if pair.len() == 1 {
-            row = row.child(div().flex_1());
-        }
-        body = body.child(row);
+    let mut body = div().grid().grid_cols(2).w_full().gap_x_3().gap_y_2();
+    for &(orig_idx, summary, rank) in &member_entries {
+        body = body.child(render_dict_card(
+            view,
+            orig_idx,
+            summary,
+            Some(&gid),
+            rank,
+            cx,
+        ));
     }
 
     v_flex()
         .w_full()
         .gap_2()
         .p_2p5()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(bg)

@@ -44,7 +44,16 @@ ycdrs-mpv --install-extension
 ycdrs-ollama --install-extension
 ```
 
-**Updating:** Re-run the `cargo +nightly install` command above.
+Or, from a local clone (single workspace build so GPUI compiles only once across all three binaries):
+
+```sh
+cargo +nightly build --release -p ycdrs -p ycdrs-mpv -p ycdrs-ollama
+cp target/release/ycdrs target/release/ycdrs-mpv target/release/ycdrs-ollama ~/.cargo/bin/
+ycdrs-mpv --install-extension
+ycdrs-ollama --install-extension
+```
+
+**Updating:** Re-run either command above (you can skip the `--install-extension` lines after the first setup unless an extension's manifest changes).
 
 ## Features
 

@@ -77,7 +77,6 @@ fn speaker_menu_row(
         .gap_1p5()
         .px_2()
         .py_1()
-        .rounded_sm()
         .whitespace_nowrap()
         .text_xs()
         .text_color(fg)

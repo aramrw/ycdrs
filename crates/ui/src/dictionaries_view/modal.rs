@@ -101,7 +101,6 @@ pub fn render_group_modal(
             .justify_between()
             .gap_3()
             .p_2p5()
-            .rounded_lg()
             .border_1()
             .border_color(border)
             .bg(secondary)
@@ -125,9 +124,10 @@ pub fn render_group_modal(
                     .items_center()
                     .gap_2()
                     .min_w(px(0.0))
-                    .child(Icon::new(IconName::GripVertical).small().text_color(muted))
+                    .child(Icon::new(IconName::GripVertical).small().flex_shrink_0().text_color(muted))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(muted)
                             .child(SharedString::from(format!("#{rank}"))),
@@ -139,11 +139,13 @@ pub fn render_group_modal(
                             .min_w(px(0.0))
                             .child(
                                 h_flex()
+                                    .w_full()
                                     .items_center()
                                     .gap_1p5()
                                     .min_w(px(0.0))
                                     .child(
                                         div()
+                                            .min_w(px(0.0))
                                             .text_sm()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(fg)
@@ -153,6 +155,7 @@ pub fn render_group_modal(
                                     .child(
                                         Tag::secondary()
                                             .small()
+                                            .flex_shrink_0()
                                             .child(SharedString::from(summary.revision.clone())),
                                     ),
                             )
@@ -167,6 +170,7 @@ pub fn render_group_modal(
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap_1p5()
                     .child(
@@ -194,6 +198,7 @@ pub fn render_group_modal(
                             .outline()
                             .xsmall()
                             .icon(Icon::new(IconName::Trash))
+                            .tooltip("Remove dictionary")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_dictionary(t_remove.clone(), window, cx);
                             })),
@@ -206,7 +211,6 @@ pub fn render_group_modal(
                 .left(px(4.0))
                 .right(px(4.0))
                 .h(px(3.0))
-                .rounded_full()
                 .bg(primary);
             row = row.child(match side {
                 InsertSide::Before => bar.top(px(-4.0)).into_any_element(),
@@ -233,7 +237,6 @@ pub fn render_group_modal(
         .id("group-modal-card")
         .w(px(580.0))
         .max_h(px(580.0))
-        .rounded_xl()
         .border_1()
         .border_color(border)
         .bg(bg)

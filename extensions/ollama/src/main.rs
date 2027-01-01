@@ -14,12 +14,12 @@ use std::time::Duration;
 use clap::Parser;
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, WindowBounds, WindowOptions,
-    component::{Theme, ThemeMode},
+    component::ThemeMode,
     px,
 };
 use tokio::sync::mpsc as async_mpsc;
 use tracing_subscriber::EnvFilter;
-use ycdrs_ext_ui::activate_app;
+use ycdrs_ext_ui::{activate_app, apply_sharp_theme};
 use ycdrs_ipc::{
     ExtensionAction, ExtensionActionRequest, ExtensionActionResponse, ExtensionActionServer,
     ExtensionMode, ExternalExtensionManifest, HostWatchdog, IpcClient, IpcResponse,
@@ -159,7 +159,7 @@ fn run_config_only(config: SharedOllamaConfig, ollama: OllamaClient) {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        apply_sharp_theme(ThemeMode::Dark, cx);
 
         cx.on_window_closed(|cx, _| {
             cx.quit();
@@ -377,7 +377,7 @@ fn main() -> anyhow::Result<()> {
             set_accessory_policy();
         }
         gpui_kit::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        apply_sharp_theme(ThemeMode::Dark, cx);
 
         let popup_close = popup.clone();
         cx.on_window_closed(move |_cx, closed_id| {

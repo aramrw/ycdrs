@@ -266,7 +266,7 @@ fn render_extension_card(
     let mut title_row = h_flex()
         .items_center()
         .gap_2()
-        .child(div().size(px(8.0)).rounded_full().bg(dot_color))
+        .child(div().size(px(8.0)).bg(dot_color))
         .child(
             div()
                 .text_sm()
@@ -433,7 +433,6 @@ fn render_extension_card(
         .min_w(px(0.0))
         .gap_1p5()
         .p_3()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -547,7 +546,6 @@ impl Render for ExtensionsView {
                     .w_full()
                     .gap_1p5()
                     .p_4()
-                    .rounded_lg()
                     .border_1()
                     .border_color(border)
                     .bg(secondary)
@@ -566,24 +564,11 @@ impl Render for ExtensionsView {
                     ),
             );
         } else {
-            let mut iter = snapshot.into_iter().enumerate();
-            while let Some((idx_a, (path_a, manifest_a, running_a))) = iter.next() {
-                let mut row = h_flex().w_full().gap_3().items_stretch().child(
-                    div().flex_1().min_w(px(0.0)).child(render_extension_card(
-                        idx_a, path_a, manifest_a, running_a, cx,
-                    )),
-                );
-                if let Some((idx_b, (path_b, manifest_b, running_b))) = iter.next() {
-                    row = row.child(
-                        div().flex_1().min_w(px(0.0)).child(render_extension_card(
-                            idx_b, path_b, manifest_b, running_b, cx,
-                        )),
-                    );
-                } else {
-                    row = row.child(div().flex_1().min_w(px(0.0)));
-                }
-                list = list.child(row);
+            let mut grid = div().grid().grid_cols(2).w_full().gap_3();
+            for (idx, (path, manifest, running)) in snapshot.into_iter().enumerate() {
+                grid = grid.child(render_extension_card(idx, path, manifest, running, cx));
             }
+            list = list.child(grid);
         }
 
         v_flex()

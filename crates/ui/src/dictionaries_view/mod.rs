@@ -106,7 +106,6 @@ impl Render for DragPreviewCard {
             .px_3()
             .py_2()
             .max_w(px(280.0))
-            .rounded_lg()
             .border_1()
             .border_color(primary)
             .bg(bg.opacity(0.95))

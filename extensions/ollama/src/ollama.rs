@@ -110,6 +110,12 @@ struct InFlightGuard {
     inner: Arc<OllamaInner>,
 }
 
+async fn wait_for_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
 impl InFlightGuard {
     fn acquire(inner: Arc<OllamaInner>) -> Self {
         inner.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -280,6 +286,9 @@ impl OllamaClient {
         let body = json!({
             "model": profile.model,
             "keep_alive": keep_alive_json(&profile.keep_alive),
+            "options": {
+                "num_ctx": profile.num_ctx,
+            },
         });
         self.0.rt.block_on(async move {
             let resp = http
@@ -354,12 +363,15 @@ impl OllamaClient {
         let inner_ref = self.0.clone();
 
         self.0.rt.block_on(async move {
-            let mut resp = http
-                .post(url)
-                .json(&body)
-                .timeout(Duration::from_secs(120))
-                .send()
-                .await?;
+            let mut resp = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&cancel) => return Ok(()),
+                res = http
+                    .post(url)
+                    .json(&body)
+                    .timeout(Duration::from_secs(120))
+                    .send() => res?,
+            };
 
             let status = resp.status();
             if !status.is_success() {
@@ -374,10 +386,15 @@ impl OllamaClient {
             }
 
             let mut buf: Vec<u8> = Vec::new();
-            while let Some(chunk) = resp.chunk().await? {
-                if cancel.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
+            loop {
+                let chunk = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&cancel) => return Ok(()),
+                    res = resp.chunk() => match res? {
+                        Some(chunk) => chunk,
+                        None => break,
+                    },
+                };
                 buf.extend_from_slice(&chunk);
                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
@@ -594,6 +611,52 @@ mod tests {
         assert_eq!(
             parsed["messages"][3]["content"],
             json!("Is vacinante a real Spanish word?")
+        );
+    }
+
+    #[test]
+    fn chat_messages_stream_aborts_promptly_when_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("http://{addr}");
+
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let client = OllamaClient::new().unwrap();
+        let profile = OllamaProfile {
+            host,
+            model: "qwen3.5:4b".to_string(),
+            ..Default::default()
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+
+        let start = Instant::now();
+        let res = client.chat_messages_stream(
+            &profile,
+            vec![ChatMessage::user("hello")],
+            false,
+            cancel,
+            |_| {},
+        );
+        let elapsed = start.elapsed();
+
+        let _ = hold_tx.send(());
+        flipper.join().unwrap();
+        server.join().unwrap();
+
+        assert!(res.is_ok(), "expected Ok(()) on cancel, got {res:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected prompt cancellation under 500ms, took {elapsed:?}"
         );
     }
 }

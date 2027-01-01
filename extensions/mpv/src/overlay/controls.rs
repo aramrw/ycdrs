@@ -74,7 +74,6 @@ pub(super) fn render_controls_slot(
                 .gap_1()
                 .px_2()
                 .py_0p5()
-                .rounded_full()
                 .bg(rgba(0x0f111766))
                 .hover(|s| s.bg(rgba(0x0f1117cc)))
                 .cursor_pointer()
@@ -82,7 +81,7 @@ pub(super) fn render_controls_slot(
                     this.toggle_controls(cx);
                     window.focus(&this.focus_handle, cx);
                 }))
-                .child(div().size(px(7.0)).rounded_full().bg(status_dot_color))
+                .child(div().size(px(7.0)).bg(status_dot_color))
                 .child(
                     Icon::new(IconName::ChevronUp)
                         .size(px(12.0))
@@ -97,11 +96,10 @@ pub(super) fn render_controls_slot(
         .gap_1()
         .h_full()
         .px_2()
-        .rounded_md()
         .bg(rgba(0x0f1117cc))
         .border_1()
         .border_color(theme.border)
-        .child(div().size(px(8.0)).rounded_full().bg(status_dot_color))
+        .child(div().size(px(8.0)).bg(status_dot_color))
         .child(
             div()
                 .max_w(px(120.0))
@@ -429,11 +427,10 @@ fn render_launcher_pill(
         .gap_2()
         .px_3()
         .py_1p5()
-        .rounded_lg()
         .bg(rgba(0x0f1117e0))
         .border_1()
         .border_color(border)
-        .child(div().size(px(8.0)).rounded_full().bg(status_dot_color))
+        .child(div().size(px(8.0)).bg(status_dot_color))
         .child(status_widget)
         .child(
             Button::new("mpv-open-video-btn")
@@ -512,7 +509,6 @@ pub(super) fn render_subtitle_pill(
             .max_w(px(940.0))
             .px_4()
             .py(px(6.0))
-            .rounded_lg()
             .bg(rgba(0x0f1117e0))
             .border_1()
             .border_color(rgba(0xffffff22))

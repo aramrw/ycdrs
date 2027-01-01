@@ -20,3 +20,14 @@ pub use icons::resolve_icon_name;
 pub use platform::activate_app;
 pub use popup_bounds::{popup_bounds_for_anchor, popup_bounds_for_anchor_below};
 pub use scan_text::{ActiveScanHighlight, OnScanHover, ScanHoverHit, ScanText};
+
+/// Applies `mode` and enforces sharp 0px corners across all GPUI Component
+/// surfaces, buttons, inputs, tags, and switch tracks/thumbs.
+pub fn apply_sharp_theme(mode: gpui_kit::component::ThemeMode, cx: &mut gpui_kit::App) {
+    gpui_kit::component::Theme::change(mode, None, cx);
+    gpui_kit::component::Theme::update(cx, |theme| {
+        theme.radius = gpui_kit::px(0.0);
+        theme.radius_lg = gpui_kit::px(0.0);
+        theme.window_radius = gpui_kit::px(0.0);
+    });
+}

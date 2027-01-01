@@ -492,6 +492,14 @@ impl DictionaryPopupView {
         Some((outcome, sentence, self.pinned))
     }
 
+    pub fn selected_index(&self, cx: &App) -> usize {
+        self.results_view.read(cx).selected_index()
+    }
+
+    pub fn select_entry(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.results_view.update(cx, |v, cx| v.select_entry(idx, cx));
+    }
+
     pub fn selected_entry_snapshot(&self, cx: &App) -> Option<SelectedEntrySnapshot> {
         let (entry_idx, entry, query, matched_text, sentence) =
             self.results_view.read(cx).selected_entry_snapshot()?;
@@ -615,7 +623,6 @@ impl DictionaryPopupView {
                     div()
                         .px_1p5()
                         .py_0p5()
-                        .rounded_sm()
                         .border_1()
                         .border_color(base.mix_oklab(transparent, 0.45))
                         .bg(base.mix_oklab(transparent, 0.2))
@@ -811,7 +818,6 @@ impl Render for DictionaryPopupView {
             .min_h(px(0.0))
             .p_3()
             .gap_2()
-            .rounded_xl()
             .bg(bg)
             .border_1()
             .border_color(border)

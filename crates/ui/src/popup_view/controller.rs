@@ -27,6 +27,7 @@ struct SuspendedPopup {
     pinned: bool,
     bounds: WindowBounds,
     nesting_depth: usize,
+    selected_index: usize,
     active_count: Arc<AtomicUsize>,
 }
 
@@ -36,6 +37,7 @@ struct SuspendedPopup {
 pub struct PopupController {
     slot: Rc<RefCell<Option<(AnyWindowHandle, Entity<DictionaryPopupView>)>>>,
     suspended: Rc<RefCell<Option<SuspendedPopup>>>,
+    last_selected: Rc<RefCell<Option<SelectedEntrySnapshot>>>,
     active_flag: Arc<AtomicBool>,
     active_count: Arc<AtomicUsize>,
 }
@@ -49,9 +51,14 @@ impl PopupController {
         Self {
             slot: Rc::new(RefCell::new(None)),
             suspended: Rc::new(RefCell::new(None)),
+            last_selected: Rc::new(RefCell::new(None)),
             active_flag,
             active_count,
         }
+    }
+
+    pub fn clear_last_selected(&self) {
+        *self.last_selected.borrow_mut() = None;
     }
 
     pub fn is_open(&self) -> bool {
@@ -62,13 +69,22 @@ impl PopupController {
         self.active_flag.clone()
     }
 
-    pub fn on_window_closed(&self, closed_id: WindowId) {
-        if let Ok(mut guard) = self.slot.try_borrow_mut() {
+    pub fn on_window_closed(&self, closed_id: WindowId, cx: &App) {
+        let closed = if let Ok(mut guard) = self.slot.try_borrow_mut() {
             if guard.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
-                *guard = None;
-                if self.active_count.load(Ordering::Relaxed) == 0 {
-                    self.active_flag.store(false, Ordering::Relaxed);
-                }
+                guard.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((_, view)) = closed {
+            if let Some(snap) = view.read(cx).selected_entry_snapshot(cx) {
+                *self.last_selected.borrow_mut() = Some(snap);
+            }
+            if self.active_count.load(Ordering::Relaxed) == 0 {
+                self.active_flag.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -143,6 +159,7 @@ impl PopupController {
         cx: &mut App,
     ) {
         *self.suspended.borrow_mut() = None;
+        *self.last_selected.borrow_mut() = None;
         let bounds = if prefer_below {
             popup_bounds_for_anchor_below(anchor, DEFAULT_POPUP_WIDTH, DEFAULT_POPUP_HEIGHT, cx)
         } else {
@@ -191,6 +208,7 @@ impl PopupController {
             sentence,
             false,
             nesting_depth,
+            0,
             WindowBounds::Windowed(bounds),
             cx,
         );
@@ -207,6 +225,7 @@ impl PopupController {
         sentence: Option<String>,
         pinned: bool,
         nesting_depth: usize,
+        selected_index: usize,
         window_bounds: WindowBounds,
         cx: &mut App,
     ) {
@@ -235,6 +254,9 @@ impl PopupController {
                 v.set_active_tracking(flag, count);
                 v.set_nesting_depth(nesting_depth, cx);
                 v.set_result(outcome, sentence, cx);
+                if selected_index > 0 {
+                    v.select_entry(selected_index, cx);
+                }
                 v.set_pinned(pinned, cx);
                 v
             })
@@ -257,6 +279,9 @@ impl PopupController {
         *self.suspended.borrow_mut() = None;
         let popup = self.slot.borrow_mut().take();
         if let Some((handle, view)) = popup {
+            if let Some(snap) = view.read(cx).selected_entry_snapshot(cx) {
+                *self.last_selected.borrow_mut() = Some(snap);
+            }
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |v, cx| v.hide_children(cx));
                 window.remove_window();
@@ -280,6 +305,7 @@ impl PopupController {
 
         let mut should_suspend = false;
         let mut captured: Option<SuspendedPopup> = None;
+        let mut captured_selected: Option<SelectedEntrySnapshot> = None;
         let _ = handle.update(cx, |_, window, cx| {
             if window.is_window_active() {
                 self.active_flag.store(true, Ordering::Relaxed);
@@ -287,8 +313,10 @@ impl PopupController {
             }
             should_suspend = true;
             let bounds = window.window_bounds();
-            let (captured_state, active_count) = {
+            let (captured_state, active_count, selected_snap) = {
                 let view_ref = view.read(cx);
+                let selected_index = view_ref.selected_index(cx);
+                let selected_snap = view_ref.selected_entry_snapshot(cx);
                 let snap = view_ref.current_snapshot(cx).map(|(outcome, sentence, pinned)| {
                     (
                         view_ref.ycd.clone(),
@@ -299,12 +327,23 @@ impl PopupController {
                         sentence,
                         pinned,
                         view_ref.nesting_depth(),
+                        selected_index,
                     )
                 });
-                (snap, view_ref.active_count_handle())
+                (snap, view_ref.active_count_handle(), selected_snap)
             };
-            if let Some((ycd, drafts, ui_settings, callbacks, outcome, sentence, pinned, nesting_depth)) =
-                captured_state
+            captured_selected = selected_snap;
+            if let Some((
+                ycd,
+                drafts,
+                ui_settings,
+                callbacks,
+                outcome,
+                sentence,
+                pinned,
+                nesting_depth,
+                selected_index,
+            )) = captured_state
             {
                 captured = Some(SuspendedPopup {
                     ycd,
@@ -316,6 +355,7 @@ impl PopupController {
                     pinned,
                     bounds,
                     nesting_depth,
+                    selected_index,
                     active_count,
                 });
             }
@@ -325,6 +365,9 @@ impl PopupController {
 
         if should_suspend {
             self.slot.borrow_mut().take();
+            if let Some(snap) = captured_selected {
+                *self.last_selected.borrow_mut() = Some(snap);
+            }
             if self.active_count.load(Ordering::Relaxed) == 0 {
                 self.active_flag.store(false, Ordering::Relaxed);
             }
@@ -350,6 +393,7 @@ impl PopupController {
             saved.sentence,
             saved.pinned,
             saved.nesting_depth,
+            saved.selected_index,
             saved.bounds,
             cx,
         );
@@ -377,5 +421,6 @@ impl PopupController {
             .borrow()
             .as_ref()
             .and_then(|(_, view)| view.read(cx).selected_entry_snapshot(cx))
+            .or_else(|| self.last_selected.borrow().clone())
     }
 }

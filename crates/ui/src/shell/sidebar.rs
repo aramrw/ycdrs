@@ -36,7 +36,6 @@ fn rail_icon_button(
         .justify_center()
         .w(px(36.0))
         .h(px(36.0))
-        .rounded_md()
         .cursor_pointer()
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
@@ -58,7 +57,6 @@ fn rail_icon_button(
                     .top(px(8.0))
                     .bottom(px(8.0))
                     .w(px(2.5))
-                    .rounded_full()
                     .bg(accent),
             );
     } else {
@@ -74,7 +72,6 @@ fn rail_icon_button(
                 .top(px(5.0))
                 .right(px(5.0))
                 .size(px(7.0))
-                .rounded_full()
                 .bg(color)
                 .border_1()
                 .border_color(cx.theme().secondary),
@@ -103,7 +100,6 @@ fn render_profile_rail_picker(shell: &AppShell, cx: &mut Context<AppShell>) -> A
         .w(px(36.0))
         .h(px(36.0))
         .p_0()
-        .rounded_md()
         .tooltip(tip);
 
     if is_default {
@@ -121,7 +117,6 @@ fn render_profile_rail_picker(shell: &AppShell, cx: &mut Context<AppShell>) -> A
                 .justify_center()
                 .w(px(24.0))
                 .h(px(24.0))
-                .rounded_full()
                 .bg(surface)
                 .border_1()
                 .border_color(border)

@@ -2,7 +2,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
     assets::IconName,
     component::{
-        ActiveTheme, Icon, Sizable, Theme, ThemeMode,
+        ActiveTheme, Icon, Sizable, ThemeMode,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::Input,
@@ -62,7 +62,6 @@ pub fn render_profiles_section(
     v_flex()
         .gap_2()
         .p_3()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -146,7 +145,6 @@ pub fn render_language_section(
     v_flex()
         .gap_2()
         .p_3()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -183,7 +181,6 @@ pub fn render_toggle_card(
         .justify_between()
         .gap_3()
         .p_3()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -292,7 +289,6 @@ pub fn render_hover_popups_section(
         .w_full()
         .gap_2p5()
         .p_3()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -373,7 +369,6 @@ pub fn render_backup_section(cx: &mut Context<SettingsView>) -> AnyElement {
     v_flex()
         .gap_2()
         .p_3()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -435,7 +430,6 @@ pub fn render_storage_section(
     v_flex()
         .gap_1()
         .p_3()
-        .rounded_lg()
         .border_1()
         .border_color(border)
         .bg(secondary)
@@ -470,13 +464,13 @@ pub fn render_storage_section(
                         } else {
                             "Switch to Dark"
                         })
-                        .on_click(|_, window, cx| {
+                        .on_click(|_, _, cx| {
                             let next = if cx.theme().mode.is_dark() {
                                 ThemeMode::Light
                             } else {
                                 ThemeMode::Dark
                             };
-                            Theme::change(next, Some(window), cx);
+                            crate::apply_sharp_theme(next, cx);
                         }),
                 ),
         )

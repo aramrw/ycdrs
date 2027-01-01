@@ -2,7 +2,7 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled,
     assets::IconName,
-    component::{ActiveTheme, Icon, Sizable, Theme, ThemeMode, h_flex},
+    component::{ActiveTheme, Icon, Sizable, ThemeMode, h_flex},
     div, px,
 };
 
@@ -22,7 +22,6 @@ fn status_divider(cx: &Context<AppShell>) -> AnyElement {
 fn status_dot(color: gpui_kit::Hsla) -> AnyElement {
     div()
         .size(px(6.0))
-        .rounded_full()
         .bg(color)
         .flex_shrink_0()
         .into_any_element()
@@ -45,7 +44,6 @@ fn status_segment(
         .gap_1p5()
         .px_1p5()
         .py_0p5()
-        .rounded_sm()
         .cursor_pointer()
         .text_xs()
         .text_color(muted)
@@ -177,7 +175,6 @@ pub fn render_status_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                 .gap_1()
                 .px_1p5()
                 .py_0p5()
-                .rounded_sm()
                 .cursor_pointer()
                 .text_xs()
                 .text_color(muted)
@@ -191,13 +188,13 @@ pub fn render_status_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                     .xsmall(),
                 )
                 .child(if is_dark { "Light" } else { "Dark" })
-                .on_click(|_, window, cx| {
+                .on_click(|_, _, cx| {
                     let next = if cx.theme().mode.is_dark() {
                         ThemeMode::Light
                     } else {
                         ThemeMode::Dark
                     };
-                    Theme::change(next, Some(window), cx);
+                    crate::apply_sharp_theme(next, cx);
                 }),
         );
 

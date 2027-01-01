@@ -34,6 +34,7 @@ use crate::ollama::{ChatMessage, OllamaClient};
 
 pub const DEFAULT_POPUP_WIDTH: f32 = 460.0;
 pub const DEFAULT_POPUP_HEIGHT: f32 = 400.0;
+const APPEND_DEBOUNCE_MS: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FollowUpTurn {
@@ -190,6 +191,7 @@ pub struct OllamaPopupView {
     copied_flash: bool,
     copied_gen: u64,
     request_gen: u64,
+    append_debounce_gen: u64,
     active_cancel: Option<Arc<AtomicBool>>,
     active_flag: Option<Arc<AtomicBool>>,
     pinned_flag: Option<Arc<AtomicBool>>,
@@ -293,6 +295,7 @@ impl OllamaPopupView {
             copied_flash: false,
             copied_gen: 0,
             request_gen: 0,
+            append_debounce_gen: 0,
             active_cancel: None,
             active_flag: None,
             pinned_flag: None,
@@ -334,7 +337,26 @@ impl OllamaPopupView {
             .update(cx, |state, cx| state.set_value(merged, window, cx));
         self.set_pinned(true);
         self.copied_flash = false;
-        self.run_generation(cx);
+        self.cancel_active_stream();
+        let debounce_gen = self.append_debounce_gen;
+        self.error = None;
+        self.loading = true;
+        cx.notify();
+
+        cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                cx.background_executor()
+                    .timer(Duration::from_millis(APPEND_DEBOUNCE_MS))
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.append_debounce_gen == debounce_gen {
+                        this.run_generation(cx);
+                    }
+                });
+            }
+        })
+        .detach();
         true
     }
 
@@ -383,6 +405,7 @@ impl OllamaPopupView {
     }
 
     fn cancel_active_stream(&mut self) {
+        self.append_debounce_gen = self.append_debounce_gen.wrapping_add(1);
         if let Some(prev) = self.active_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -946,7 +969,6 @@ impl Render for OllamaPopupView {
             .min_h(px(0.0))
             .p_3()
             .gap_2()
-            .rounded_xl()
             .bg(theme.background)
             .border_1()
             .border_color(theme.border)
@@ -1066,7 +1088,6 @@ impl Render for OllamaPopupView {
                 .flex_1()
                 .min_h(px(0.0))
                 .p_2p5()
-                .rounded_md()
                 .bg(theme.secondary)
                 .border_1()
                 .border_color(theme.border)
@@ -1083,7 +1104,6 @@ impl Render for OllamaPopupView {
                 .flex_1()
                 .min_h(px(0.0))
                 .p_2p5()
-                .rounded_md()
                 .bg(theme.secondary)
                 .border_1()
                 .border_color(theme.border)
@@ -1099,7 +1119,6 @@ impl Render for OllamaPopupView {
                 .flex_1()
                 .min_h(px(0.0))
                 .p_2p5()
-                .rounded_md()
                 .bg(theme.secondary)
                 .border_1()
                 .border_color(theme.border)
@@ -1116,7 +1135,6 @@ impl Render for OllamaPopupView {
                 .min_h(px(0.0))
                 .p_1p5()
                 .gap_1()
-                .rounded_md()
                 .bg(theme.secondary)
                 .border_1()
                 .border_color(theme.border)
@@ -1136,7 +1154,6 @@ impl Render for OllamaPopupView {
                         .w_full()
                         .px_1p5()
                         .py_1()
-                        .rounded_sm()
                         .bg(theme.background)
                         .border_1()
                         .border_color(theme.border)

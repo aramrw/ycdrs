@@ -94,7 +94,6 @@ fn hover_menu_row(
         .gap_1p5()
         .px_2()
         .py_1()
-        .rounded_sm()
         .cursor_pointer()
         .whitespace_nowrap()
         .text_xs()

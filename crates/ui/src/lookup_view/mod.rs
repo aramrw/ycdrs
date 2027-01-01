@@ -688,7 +688,6 @@ impl Render for LookupResultsView {
             list = list.child(
                 div()
                     .p_3()
-                    .rounded_md()
                     .border_1()
                     .border_color(border_color)
                     .text_sm()

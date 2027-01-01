@@ -62,7 +62,7 @@ pub use ycdrs_core::{
 pub use ycdrs_ext_ui::{
     ActiveScanHighlight, AnkiNoteMatch, AnkiNoteSearchFn, AnkiTermInputStyle, AnkiTermSearchEvent,
     AnkiTermSearchInput, HoverText, OnScanHover, ScanHoverHit, ScanText, activate_app,
-    char_range_at, ipc_anki_search_fn,
+    apply_sharp_theme, char_range_at, ipc_anki_search_fn,
 };
 
 /// Builds an [`AnkiNoteSearchFn`] backed directly by a local [`SharedYomichan`] instance.

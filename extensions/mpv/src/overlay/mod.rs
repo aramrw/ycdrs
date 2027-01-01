@@ -1171,14 +1171,18 @@ impl MpvOverlayView {
             let _ = prev.update(cx, |_, window, _| window.remove_window());
         }
 
-        if let Some(req) = req {
-            self.open_trim_popup_window(req, cx);
+        let mut base_req = req.unwrap_or_else(|| self.default_trim_request());
+        if base_req.entry.is_some() {
+            self.open_trim_popup_window(base_req, cx);
             return;
         }
 
-        let mut base_req = self.default_trim_request();
         let sub_text = base_req.initial_sentence.clone();
-        let last_hovered_term = self.last_hovered_term.clone();
+        let last_hovered_term = if !base_req.initial_term.trim().is_empty() {
+            base_req.initial_term.clone()
+        } else {
+            self.last_hovered_term.clone()
+        };
         let prefer_popup = self.config.get().prefer_popup;
         let client = self.backend.client().clone();
 
@@ -1192,17 +1196,7 @@ impl MpvOverlayView {
                 if let Some(sel) = selected.filter(|s| {
                     selected_entry_matches_mpv(s, &sub_text, &last_hovered_term, prefer_popup)
                 }) {
-                    base_req.entry_idx = Some(sel.entry_idx);
-                    if let Some(term) = sel
-                        .entry
-                        .headwords
-                        .first()
-                        .map(|hw| hw.term.trim())
-                        .filter(|t| !t.is_empty())
-                    {
-                        base_req.initial_term = term.to_string();
-                    }
-                    base_req.entry = Some(sel.entry);
+                    apply_selected_entry_to_trim_request(&mut base_req, sel);
                 }
                 let _ = this.update(&mut cx, |this, cx| {
                     this.open_trim_popup_window(base_req, cx);
@@ -1213,6 +1207,9 @@ impl MpvOverlayView {
     }
 
     fn open_trim_popup_window(&mut self, req: TrimPopupRequest, cx: &mut Context<Self>) {
+        if let Some(prev) = self.trim_popup.take() {
+            let _ = prev.update(cx, |_, window, _| window.remove_window());
+        }
         let anchor = self.last_anchor.or_else(|| {
             self.last_bar_bounds.map(|b| PopupAnchor {
                 x: f32::from(b.origin.x + b.size.width * 0.5),
@@ -1583,6 +1580,20 @@ pub(super) fn finalize_recording_range(start: f64, end: f64) -> (f64, f64) {
     (s, e.max(s + 0.10))
 }
 
+fn apply_selected_entry_to_trim_request(req: &mut TrimPopupRequest, sel: SelectedEntrySnapshot) {
+    req.entry_idx = Some(sel.entry_idx);
+    if let Some(term) = sel
+        .entry
+        .headwords
+        .first()
+        .map(|hw| hw.term.trim())
+        .filter(|t| !t.is_empty())
+    {
+        req.initial_term = term.to_string();
+    }
+    req.entry = Some(sel.entry);
+}
+
 fn normalize_ws_lower(raw: &str) -> String {
     raw.split_whitespace()
         .collect::<Vec<_>>()
@@ -1630,10 +1641,29 @@ fn selected_entry_matches_mpv(
 
 #[cfg(test)]
 mod tests {
-    use super::{finalize_recording_range, selected_entry_matches_mpv};
+    use super::{
+        apply_selected_entry_to_trim_request, finalize_recording_range, selected_entry_matches_mpv,
+    };
+    use crate::mpv_ipc::MpvState;
+    use crate::trim_popup::TrimPopupRequest;
     use ycdrs_ipc::{SelectedEntrySnapshot, SelectedEntrySource, TermDictionaryEntry};
 
     fn dummy_entry() -> TermDictionaryEntry {
+        dummy_entry_with_term(None)
+    }
+
+    fn dummy_entry_with_term(term: Option<&str>) -> TermDictionaryEntry {
+        let headwords = match term {
+            Some(t) => serde_json::json!([{
+                "index": 0,
+                "term": t,
+                "reading": t,
+                "sources": [],
+                "tags": [],
+                "word_classes": []
+            }]),
+            None => serde_json::json!([]),
+        };
         serde_json::from_value(serde_json::json!({
             "entry_type": "term",
             "is_primary": true,
@@ -1646,7 +1676,7 @@ mod tests {
             "source_term_exact_match_count": 0,
             "match_primary_reading": true,
             "max_original_text_length": 0,
-            "headwords": [],
+            "headwords": headwords,
             "definitions": [],
             "pronunciations": [],
             "frequencies": []
@@ -1700,6 +1730,67 @@ mod tests {
             "hola mundo",
             "hola",
             false
+        ));
+    }
+
+    #[test]
+    fn applies_selected_entry_to_recording_trim_request() {
+        let mut req = TrimPopupRequest {
+            entry_idx: None,
+            entry: None,
+            initial_term: "cabe".to_string(),
+            initial_sentence: "No cabe duda.".to_string(),
+            start_sec: 10.0,
+            end_sec: 12.0,
+            mpv_state: MpvState::default(),
+        };
+        let sel = SelectedEntrySnapshot {
+            source: SelectedEntrySource::Popup,
+            entry_idx: 1,
+            entry: dummy_entry_with_term(Some("caber")),
+            query: "cabe".to_string(),
+            matched_text: "cabe".to_string(),
+            sentence: Some("No cabe duda.".to_string()),
+        };
+
+        apply_selected_entry_to_trim_request(&mut req, sel);
+
+        assert_eq!(req.entry_idx, Some(1));
+        assert_eq!(req.initial_term, "caber");
+        assert!(req.entry.is_some());
+        assert_eq!(
+            req.entry
+                .as_ref()
+                .and_then(|e| e.headwords.first())
+                .map(|hw| hw.term.as_str()),
+            Some("caber")
+        );
+    }
+
+    #[test]
+    fn matches_popup_selection_across_recorded_cues_and_later_subtitles() {
+        let popup_sel = SelectedEntrySnapshot {
+            source: SelectedEntrySource::Popup,
+            entry_idx: 1,
+            entry: dummy_entry_with_term(Some("caber")),
+            query: "cabe".to_string(),
+            matched_text: "cabe".to_string(),
+            sentence: Some("No cabe duda.".to_string()),
+        };
+
+        // Recording spans multiple cues containing the original sentence.
+        assert!(selected_entry_matches_mpv(
+            &popup_sel,
+            "No cabe duda.\nPero vamos a ver.",
+            "cabe",
+            true
+        ));
+        // Video played past the subtitle line before finishing recording.
+        assert!(selected_entry_matches_mpv(
+            &popup_sel,
+            "Otra línea distinta",
+            "cabe",
+            true
         ));
     }
 }
