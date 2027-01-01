@@ -17,10 +17,10 @@ authors = ["aramrw"]
 repository = "https://github.com/aramrw/ycdrs"
 
 [workspace.dependencies]
-# External engine workspace (locally patched via parent .cargo/config.toml during dev)
-yomichan_rs = { git = "https://github.com/aramrw/yomichan_rs", features = ["anki", "audio"] }
-yomichanrs-models = { git = "https://github.com/aramrw/yomichan_rs" }
-yomichanrs-importer = { git = "https://github.com/aramrw/yomichan_rs", features = ["full"] }
+# Published engine crates (locally patched via parent .cargo/config.toml during dev)
+yomichan_rs = { version = "0.2.0", features = ["anki", "audio"] }
+yomichanrs_models = "0.1.0"
+yomichanrs_importer = { version = "0.1.0", features = ["full"] }
 
 # Internal workspace crates
 ycdrs-ipc = { version = "0.1.0", path = "crates/ipc" }

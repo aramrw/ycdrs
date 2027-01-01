@@ -24,6 +24,8 @@ rustup toolchain install nightly
 
 **2. Install `ycdrs`:**
 ```sh
+cargo +nightly install ycdrs
+# Or bleeding edge:
 cargo +nightly install --git https://github.com/aramrw/ycdrs ycdrs
 ```
 
@@ -37,7 +39,7 @@ ycdrs
 Pass any extensions in the **same** `cargo +nightly install` command so `gpui-kit` compiles only once, then register them:
 
 ```sh
-cargo +nightly install --git https://github.com/aramrw/ycdrs ycdrs ycdrs-mpv ycdrs-ollama
+cargo +nightly install ycdrs ycdrs-mpv ycdrs-ollama
 ycdrs-mpv --install-extension
 ycdrs-ollama --install-extension
 ```
@@ -46,7 +48,7 @@ ycdrs-ollama --install-extension
 
 ## Features
 
-- **Yomitan dictionary support**: Imports dictionaries via `yomichanrs-importer` with multi-language deinflection (`deinflector`).
+- **Yomitan dictionary support**: Imports dictionaries via `yomichanrs_importer` with multi-language deinflection (`deinflector`).
 - **Rich entry rendering**: Pure-Rust HTML/CSS glossary renderer with zero JavaScript and zero WebView.
 - **Anki integration**: Queue drafts locally or push directly to Anki via [`anki_direct`](https://github.com/aramrw/anki_direct).
 
@@ -76,18 +78,16 @@ See [docs/extensions.md](docs/extensions.md) to write your own extension.
 
 ## Local Development
 
-`ycdrs` depends on `yomichan_rs` via GitHub URL so anyone can build it standalone. To edit `yomichan_rs`, `anki_direct`, and `ycdrs` side by side without pushing between edits, place a local `.cargo/config.toml` in the parent directory above the repos:
+`ycdrs` depends on published crates.io versions of `yomichan_rs` so anyone can install it standalone. To edit `yomichan_rs`, `anki_direct`, and `ycdrs` side by side without publishing between edits, place a local `.cargo/config.toml` in the parent directory above the repos:
 
 ```toml
-[patch."https://github.com/aramrw/yomichan_rs"]
-yomichan_rs = { path = "/path/to/yomichan_rs/crates/yomichan_rs" }
-yomichanrs-models = { path = "/path/to/yomichan_rs/crates/models" }
-yomichanrs-importer = { path = "/path/to/yomichan_rs/crates/importer" }
-yomichanrs-audio = { path = "/path/to/yomichan_rs/crates/audio" }
-deinflector = { path = "/path/to/yomichan_rs/crates/deinflector" }
-
 [patch.crates-io]
 anki_direct = { path = "/path/to/anki_direct" }
+deinflector = { path = "/path/to/yomichan_rs/crates/deinflector" }
+yomichanrs_importer = { path = "/path/to/yomichan_rs/crates/importer" }
+yomichanrs_models = { path = "/path/to/yomichan_rs/crates/models" }
+yomichanrs_audio = { path = "/path/to/yomichan_rs/crates/audio" }
+yomichan_rs = { path = "/path/to/yomichan_rs/crates/yomichan_rs" }
 ```
 
 ## License

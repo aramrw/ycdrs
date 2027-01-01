@@ -14,7 +14,7 @@ gpui = ["dep:gpui-kit"]
 
 [dependencies]
 yomichan_rs.workspace = true
-yomichanrs-importer.workspace = true
+yomichanrs_importer.workspace = true
 ycdrs-ipc.workspace = true
 arc-swap.workspace = true
 anyhow.workspace = true

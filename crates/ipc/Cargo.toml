@@ -9,7 +9,7 @@ readme = "../../README.md"
 description = "Cross-platform loopback TCP NDJSON IPC protocol and headless Extension SDK for ycdrs (stable Rust, zero SQLite/GPUI)"
 
 [dependencies]
-yomichanrs-models.workspace = true
+yomichanrs_models.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

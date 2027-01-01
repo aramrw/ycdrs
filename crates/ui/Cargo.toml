@@ -14,7 +14,7 @@ ycdrs-core = { workspace = true, features = ["gpui"] }
 ycdrs-ipc.workspace = true
 ycdrs-ext-ui.workspace = true
 yomichan_rs.workspace = true
-yomichanrs-importer.workspace = true
+yomichanrs_importer.workspace = true
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "mp4", "vorbis", "wav", "flac"] }
 anyhow.workspace = true
 arc-swap.workspace = true
