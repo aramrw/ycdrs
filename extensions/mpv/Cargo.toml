@@ -1,0 +1,29 @@
+[package]
+name = "ycdrs-mpv"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Always-on-top GPUI mpv subtitle lookup overlay and Anki miner (IPC extension for ycdrs)"
+
+[[bin]]
+name = "ycdrs-mpv"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+ycdrs-ipc.workspace = true
+ycdrs-ext-ui.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSWindow"] }

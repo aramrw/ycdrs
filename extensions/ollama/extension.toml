@@ -1,0 +1,13 @@
+name = "Ollama Gloss & Translate"
+description = "Local Ollama literal glosser, translator, and prompt breakdown popup"
+version = "0.1.0"
+command = "yomichan-ollama"
+args = []
+mode = "background"
+enabled = true
+auto_start = true
+
+[[actions]]
+label = "Config"
+icon = "settings"
+args = ["--config"]

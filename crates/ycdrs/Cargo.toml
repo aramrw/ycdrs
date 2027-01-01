@@ -1,0 +1,38 @@
+[package]
+name = "ycdrs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "Pure-Rust GPUI desktop dictionary and mining application built on yomichan_rs"
+
+[[bin]]
+name = "ycdrs"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+ycdrs-core = { workspace = true, features = ["gpui"] }
+ycdrs-ext-ui.workspace = true
+ycdrs-ui.workspace = true
+ycdrs-ipc.workspace = true
+yomichan_rs.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage"] }
+objc2-foundation = { version = "0.3", features = ["NSData"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

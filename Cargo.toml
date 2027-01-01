@@ -1,7 +1,46 @@
 [workspace]
 members = [
-    "yomichan_ipc",
-    "yomichan_gpui",
-    "yomichan_app",
+    "crates/ipc",
+    "crates/core",
+    "crates/ext-ui",
+    "crates/ui",
+    "crates/ycdrs",
+    "extensions/mpv",
+    "extensions/ollama",
 ]
 resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["aramrw"]
+repository = "https://github.com/aramrw/ycdrs"
+
+[workspace.dependencies]
+# External engine workspace (locally patched via parent .cargo/config.toml during dev)
+yomichan_rs = { git = "https://github.com/aramrw/yomichan_rs", features = ["anki", "audio"] }
+yomichanrs-models = { git = "https://github.com/aramrw/yomichan_rs" }
+yomichanrs-importer = { git = "https://github.com/aramrw/yomichan_rs", features = ["full"] }
+
+# Internal workspace crates
+ycdrs-ipc = { version = "0.1.0", path = "crates/ipc" }
+ycdrs-core = { version = "0.1.0", path = "crates/core" }
+ycdrs-ext-ui = { version = "0.1.0", path = "crates/ext-ui" }
+ycdrs-ui = { version = "0.1.0", path = "crates/ui" }
+
+# Shared external crates
+gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
+anyhow = "1"
+arc-swap = "1"
+clap = { version = "4", features = ["derive", "env"] }
+mimalloc = "0.1"
+parking_lot = "0.12"
+rapidhash = "4"
+rusqlite = { version = "0.33.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

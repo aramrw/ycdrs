@@ -1,0 +1,14 @@
+name = "mpv Subtitle Overlay"
+description = "Always-on-top GPUI subtitle hover lookup & ffmpeg Anki media miner for mpv"
+version = "0.1.0"
+command = "yomichan-mpv"
+args = []
+mode = "on_demand"
+enabled = true
+auto_start = false
+launch_label = "Open"
+
+[[actions]]
+label = "Config"
+icon = "settings"
+args = ["--config"]

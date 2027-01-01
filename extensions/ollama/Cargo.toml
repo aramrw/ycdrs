@@ -1,0 +1,32 @@
+[package]
+name = "ycdrs-ollama"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Configurable local Ollama LLM popup & prompt-preset extension for ycdrs"
+
+[[bin]]
+name = "ycdrs-ollama"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+ycdrs-ipc.workspace = true
+ycdrs-ext-ui.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+mimalloc.workspace = true
+parking_lot.workspace = true
+reqwest = { version = "0.12", features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSRunningApplication", "NSWindow"] }
