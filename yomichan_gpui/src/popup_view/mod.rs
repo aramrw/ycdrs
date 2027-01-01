@@ -5,14 +5,14 @@ pub use controller::{PopupController, popup_bounds_for_anchor, popup_bounds_for_
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, ClickEvent, Context,
-    Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    AnyElement, App, AppContext as _, AsyncApp, ClickEvent, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement as _,
-    Styled, Window,
+    Styled, Task, Window,
     assets::IconName,
     component::{
         ActiveTheme, Colorize as _, Icon, Sizable,
@@ -24,7 +24,9 @@ use gpui_kit::{
     div, px,
 };
 use rapidhash::HashSetExt as _;
-use yomichan_ipc::{PopupAnchor, SLOT_POPUP_HEADER, UiActionContext};
+use yomichan_ipc::{
+    PopupAnchor, SLOT_POPUP_HEADER, SelectedEntrySnapshot, SelectedEntrySource, UiActionContext,
+};
 use yomichan_rs::TermDictionaryEntry;
 
 use crate::FastHashSet;
@@ -33,10 +35,14 @@ use crate::anki_cache::{
     SharedAnkiTermCache, SharedSessionMinedTerms, active_anki_cache_scope,
 };
 use crate::drafts::PendingNotesDb;
+use crate::hover_popup::{
+    HoverPopupOverlay, HoverScanConfig, HoverScanTracker, ScanAction, lookup_hover_hit,
+};
 use crate::lookup_view::{LookupResultsEvent, LookupResultsView, MineMode, session_mined_accent_color};
+use crate::scan_text::ScanHoverHit;
 use crate::service::{LookupOutcome, SharedYomichan, lookup_text};
 use crate::ui_actions::{SharedUiActionRegistry, format_definition_hint, resolve_icon_name};
-use crate::ui_config::SharedUiSettings;
+use crate::ui_config::{ResolvedPopupSurface, SharedUiSettings};
 
 
 /// Default floating dictionary popup width in logical pixels.
@@ -75,13 +81,40 @@ pub struct DictionaryPopupView {
     pub(super) ui_settings: SharedUiSettings,
     pub(super) callbacks: PopupCallbacks,
     pub(super) results_view: Entity<LookupResultsView>,
+    hover_overlay: Entity<HoverPopupOverlay>,
+    child_popup: PopupController,
+    child_tracker: HoverScanTracker,
+    child_scan_gen: u64,
+    child_scan_task: Option<Task<()>>,
+    nesting_depth: usize,
     focus_handle: FocusHandle,
     pinned: bool,
     anki_check_gen: u64,
     feedback_banner: Option<(String, bool, u32)>,
     feedback_gen: u64,
     active_flag: Option<Arc<AtomicBool>>,
+    active_count: Arc<AtomicUsize>,
+    is_active_local: bool,
     _sub: gpui_kit::Subscription,
+}
+
+impl Drop for DictionaryPopupView {
+    fn drop(&mut self) {
+        if self.is_active_local {
+            self.is_active_local = false;
+            let prev = self
+                .active_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    Some(c.saturating_sub(1))
+                })
+                .unwrap_or(0);
+            if prev <= 1 {
+                if let Some(flag) = &self.active_flag {
+                    flag.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    }
 }
 
 impl DictionaryPopupView {
@@ -94,11 +127,25 @@ impl DictionaryPopupView {
         cx: &mut Context<Self>,
     ) -> Self {
         let queue_default = ui_settings.queue_notes_by_default();
+        let hover_enabled = ui_settings.hover_popups_enabled() && ui_settings.hover_max_depth() > 0;
         let stylesheets = ycd.load_compiled_stylesheets();
         let results_view = cx.new(|cx| {
             let mut v = LookupResultsView::new_with_stylesheets(stylesheets, window, cx);
             v.set_queue_notes_by_default(queue_default, cx);
+            v.set_hover_scan_enabled(hover_enabled, cx);
             v
+        });
+
+        let results_weak_for_hl = results_view.downgrade();
+        let ycd_ov = ycd.clone();
+        let drafts_ov = drafts.clone();
+        let ui_ov = ui_settings.clone();
+        let callbacks_ov = callbacks.clone();
+        let hover_overlay = cx.new(|cx| {
+            HoverPopupOverlay::new(ycd_ov, Some(drafts_ov), Some(ui_ov), callbacks_ov, cx)
+                .with_root_highlight_callback(move |hl, cx| {
+                    let _ = results_weak_for_hl.update(cx, |v, cx| v.set_scan_highlight(hl, cx));
+                })
         });
 
         let sub = cx.subscribe_in(&results_view, window, |this, _, ev, window, cx| match ev {
@@ -167,15 +214,16 @@ impl DictionaryPopupView {
                     })
                     .detach();
             }
+            LookupResultsEvent::HoverScan(hit) => {
+                this.handle_hover_scan(hit.clone(), window, cx);
+            }
         });
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
-            if let Some(flag) = &this.active_flag {
-                flag.store(active, Ordering::Relaxed);
-            }
+            this.update_local_active(active);
             if active && window.focused(cx).is_none() {
                 window.focus(&this.focus_handle, cx);
             }
@@ -188,14 +236,155 @@ impl DictionaryPopupView {
             ui_settings,
             callbacks,
             results_view,
+            hover_overlay,
+            child_popup: PopupController::new(),
+            child_tracker: HoverScanTracker::new(),
+            child_scan_gen: 0,
+            child_scan_task: None,
+            nesting_depth: 0,
             focus_handle,
             pinned: false,
             anki_check_gen: 0,
             feedback_banner: None,
             feedback_gen: 0,
             active_flag: None,
+            active_count: Arc::new(AtomicUsize::new(0)),
+            is_active_local: false,
             _sub: sub,
         }
+    }
+
+    fn update_local_active(&mut self, active: bool) {
+        if self.is_active_local == active {
+            return;
+        }
+        self.is_active_local = active;
+        let next_count = if active {
+            self.active_count.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.active_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    Some(c.saturating_sub(1))
+                })
+                .unwrap_or(0)
+                .saturating_sub(1)
+        };
+        if let Some(flag) = &self.active_flag {
+            flag.store(next_count > 0, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn active_count_handle(&self) -> Arc<AtomicUsize> {
+        self.active_count.clone()
+    }
+
+    pub fn nesting_depth(&self) -> usize {
+        self.nesting_depth
+    }
+
+    pub fn set_nesting_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
+        self.nesting_depth = depth;
+        let can_scan = self.ui_settings.hover_popups_enabled()
+            && depth < usize::from(self.ui_settings.hover_max_depth());
+        self.results_view
+            .update(cx, |v, cx| v.set_hover_scan_enabled(can_scan, cx));
+    }
+
+    pub fn hide_children(&mut self, cx: &mut Context<Self>) {
+        self.child_scan_task.take();
+        self.child_scan_gen = self.child_scan_gen.wrapping_add(1);
+        self.child_tracker.reset_dispatched();
+        self.hover_overlay.update(cx, |o, cx| o.dismiss_all(cx));
+        self.child_popup.hide(true, cx);
+        self.results_view
+            .update(cx, |v, cx| v.set_scan_highlight(None, cx));
+    }
+
+    fn handle_hover_scan(
+        &mut self,
+        hit: Option<ScanHoverHit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = HoverScanConfig::from_settings(Some(&self.ui_settings));
+        let max_depth = usize::from(self.ui_settings.hover_max_depth());
+        if !cfg.enabled || self.nesting_depth >= max_depth {
+            self.child_tracker.on_hover_hit(None, &cfg);
+            return;
+        }
+        match self.ui_settings.hover_popup_mode().resolve_for_popup() {
+            ResolvedPopupSurface::InWindow => {
+                self.hover_overlay.update(cx, |o, cx| {
+                    o.handle_hover_hit(0, hit, window, cx);
+                });
+            }
+            ResolvedPopupSurface::FloatingWindow => {
+                if let ScanAction::Lookup(h) = self.child_tracker.on_hover_hit(hit, &cfg) {
+                    self.spawn_floating_child_lookup(h, cfg.debounce_ms, window, cx);
+                }
+            }
+        }
+    }
+
+    fn spawn_floating_child_lookup(
+        &mut self,
+        hit: ScanHoverHit,
+        debounce_ms: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.child_scan_task.take();
+        self.child_scan_gen = self.child_scan_gen.wrapping_add(1);
+        let gen = self.child_scan_gen;
+        let ycd = self.ycd.clone();
+
+        self.child_scan_task = Some(cx.spawn_in(window, async move |this, cx| {
+            if debounce_ms > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(debounce_ms))
+                    .await;
+            }
+            let hit_for_bg = hit.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { lookup_hover_hit(&ycd, &hit_for_bg) })
+                .await;
+            let Some((highlight, outcome, sentence)) = result else {
+                return;
+            };
+
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.child_scan_gen != gen {
+                    return;
+                }
+                if this.nesting_depth >= usize::from(this.ui_settings.hover_max_depth()) {
+                    return;
+                }
+                this.results_view
+                    .update(cx, |v, cx| v.set_scan_highlight(Some(highlight), cx));
+                let mut child_callbacks = this.callbacks.clone();
+                let parent_weak = cx.entity().downgrade();
+                child_callbacks.on_dismiss = Some(Rc::new(move |cx| {
+                    let _ = parent_weak.update(cx, |parent, cx| {
+                        parent.child_tracker.reset_dispatched();
+                        parent
+                            .results_view
+                            .update(cx, |v, cx| v.set_scan_highlight(None, cx));
+                    });
+                }));
+                this.child_popup.show_or_update_below(
+                    &this.ycd,
+                    &this.drafts,
+                    &this.ui_settings,
+                    &child_callbacks,
+                    outcome,
+                    Some(sentence),
+                    Some(hit.screen_anchor),
+                    this.nesting_depth + 1,
+                    cx,
+                );
+            });
+        }));
     }
 
     pub(super) fn show_feedback_banner(
@@ -233,6 +422,7 @@ impl DictionaryPopupView {
         sentence: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.hide_children(cx);
         self.pinned = false;
         self.feedback_banner = None;
         self.feedback_gen = self.feedback_gen.wrapping_add(1);
@@ -246,8 +436,11 @@ impl DictionaryPopupView {
             .try_global::<SharedSessionMinedTerms>()
             .map(|s| s.snapshot_for_profile(&active_profile));
         let queue_default = self.ui_settings.queue_notes_by_default();
+        let can_scan = self.ui_settings.hover_popups_enabled()
+            && self.nesting_depth < usize::from(self.ui_settings.hover_max_depth());
         self.results_view.update(cx, |v, cx| {
             v.set_queue_notes_by_default(queue_default, cx);
+            v.set_hover_scan_enabled(can_scan, cx);
             v.set_root_result(outcome, sentence, cx);
             v.set_drafted_terms(drafted, cx);
             if let Some(anki_terms) = cached_anki {
@@ -278,7 +471,18 @@ impl DictionaryPopupView {
     }
 
     pub fn set_active_flag(&mut self, flag: Arc<AtomicBool>) {
-        self.active_flag = Some(flag);
+        self.active_flag = Some(flag.clone());
+        self.child_popup = PopupController::new_child(flag, self.active_count.clone());
+    }
+
+    pub(super) fn set_active_tracking(
+        &mut self,
+        flag: Arc<AtomicBool>,
+        count: Arc<AtomicUsize>,
+    ) {
+        self.active_flag = Some(flag.clone());
+        self.active_count = count.clone();
+        self.child_popup = PopupController::new_child(flag, count);
     }
 
     pub fn current_snapshot(&self, cx: &App) -> Option<(LookupOutcome, Option<String>, bool)> {
@@ -286,6 +490,19 @@ impl DictionaryPopupView {
         let outcome = rv.current()?.clone();
         let sentence = rv.current_sentence().map(ToOwned::to_owned);
         Some((outcome, sentence, self.pinned))
+    }
+
+    pub fn selected_entry_snapshot(&self, cx: &App) -> Option<SelectedEntrySnapshot> {
+        let (entry_idx, entry, query, matched_text, sentence) =
+            self.results_view.read(cx).selected_entry_snapshot()?;
+        Some(SelectedEntrySnapshot {
+            source: SelectedEntrySource::Popup,
+            entry_idx,
+            entry,
+            query,
+            matched_text,
+            sentence,
+        })
     }
 
     pub fn current_query(&self, cx: &App) -> Option<String> {
@@ -421,10 +638,14 @@ impl DictionaryPopupView {
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(|| open_query.clone());
-                let target = (!open_query.is_empty()).then(|| open_query.clone());
+                let target = rv
+                    .selected_entry()
+                    .and_then(|e| e.headwords.first())
+                    .map(|hw| hw.term.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!open_query.is_empty()).then(|| open_query.clone()));
                 let definition_hint = rv
-                    .current()
-                    .and_then(|o| o.entries.first())
+                    .selected_entry()
                     .and_then(format_definition_hint);
                 let source_lang = self.ycd.0.read().language().ok();
                 let profile = self.ycd.active_profile_name();
@@ -471,6 +692,7 @@ impl DictionaryPopupView {
                             definition_hint: hint.clone(),
                             anchor: Some(anchor),
                             auto_pin: false,
+                            surrounding_context: None,
                         };
                         let reg_bg = reg_click.clone();
                         cx.background_executor()
@@ -499,7 +721,10 @@ impl DictionaryPopupView {
                 .xsmall()
                 .ghost()
                 .label("✕")
-                .on_click(|_, window, _| window.remove_window()),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.hide_children(cx);
+                    window.remove_window();
+                })),
         );
 
         h_flex()
@@ -521,14 +746,61 @@ impl Render for DictionaryPopupView {
 
         v_flex()
             .id("ext-popup-root")
+            .relative()
             .track_focus(&self.focus_handle)
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                let cfg = HoverScanConfig::from_settings(Some(&this.ui_settings));
+                let max_depth = usize::from(this.ui_settings.hover_max_depth());
+                if !cfg.enabled || this.nesting_depth >= max_depth {
+                    return;
+                }
+                match this.ui_settings.hover_popup_mode().resolve_for_popup() {
+                    ResolvedPopupSurface::InWindow => {
+                        this.hover_overlay.update(cx, |o, cx| {
+                            o.handle_modifiers_changed(ev.modifiers, window, cx);
+                        });
+                    }
+                    ResolvedPopupSurface::FloatingWindow => {
+                        if let ScanAction::Lookup(h) =
+                            this.child_tracker.on_modifiers_changed(ev.modifiers, &cfg)
+                        {
+                            this.spawn_floating_child_lookup(h, 0, window, cx);
+                        }
+                    }
+                }
+            }))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                let key = ev.keystroke.key.as_str();
+                if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control {
+                    if key.eq_ignore_ascii_case("down") {
+                        cx.stop_propagation();
+                        this.results_view
+                            .update(cx, |v, cx| v.select_delta(1, cx));
+                        return;
+                    } else if key.eq_ignore_ascii_case("up") {
+                        cx.stop_propagation();
+                        this.results_view
+                            .update(cx, |v, cx| v.select_delta(-1, cx));
+                        return;
+                    }
+                }
+                if key.eq_ignore_ascii_case("escape")
                     && !ev.keystroke.modifiers.platform
                     && !ev.keystroke.modifiers.control
                     && !ev.keystroke.modifiers.alt
                 {
                     cx.stop_propagation();
+                    let popped_overlay = this.hover_overlay.update(cx, |o, cx| o.pop_top(cx));
+                    if popped_overlay {
+                        return;
+                    }
+                    if this.child_popup.is_open() {
+                        this.child_popup.hide(true, cx);
+                        this.child_tracker.reset_dispatched();
+                        this.results_view
+                            .update(cx, |v, cx| v.set_scan_highlight(None, cx));
+                        return;
+                    }
                     window.remove_window();
                     if let Some(on_dismiss) = this.callbacks.on_dismiss.clone() {
                         gpui_kit::App::defer(cx, move |cx| on_dismiss(cx));
@@ -556,6 +828,7 @@ impl Render for DictionaryPopupView {
                         this.pinned = true;
                         cx.notify();
                     }
+                    this.hide_children(cx);
                 }),
             )
             .child(header)
@@ -567,5 +840,6 @@ impl Render for DictionaryPopupView {
                     .overflow_hidden()
                     .child(self.results_view.clone()),
             )
+            .child(self.hover_overlay.clone())
     }
 }

@@ -203,6 +203,17 @@ pub(crate) fn spawn_ui_event_loop(
                             }
                         });
                     }
+                    HostUiEvent::GetSelectedEntry { reply } => {
+                        let selection = cx.update(|cx| {
+                            host.popup.selected_entry_snapshot(cx).or_else(|| {
+                                host.slot
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|(_, shell)| shell.read(cx).selected_entry_snapshot(cx))
+                            })
+                        });
+                        let _ = reply.send(selection);
+                    }
                 }
             }
         }

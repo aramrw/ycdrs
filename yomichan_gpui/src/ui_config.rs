@@ -4,13 +4,86 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use gpui_kit::Global;
+use gpui_kit::{Global, Modifiers};
 use serde::{Deserialize, Serialize};
 
 use crate::drafts::default_data_dir;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_hover_max_depth() -> u8 {
+    4
+}
+
+/// Concrete surface used to display hover lookup popups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedPopupSurface {
+    InWindow,
+    FloatingWindow,
+}
+
+/// How nested hover lookup popups are rendered across Search and floating popups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoverPopupMode {
+    /// Hybrid on macOS/Windows (in-window in Search, floating in DictionaryPopupView),
+    /// in-window everywhere on Linux.
+    #[default]
+    Auto,
+    /// In-window overlay in Search, chained floating OS windows in DictionaryPopupView.
+    Hybrid,
+    /// Always render as in-window layered overlays.
+    InWindow,
+    /// Always render as floating OS popup windows.
+    FloatingWindow,
+}
+
+impl HoverPopupMode {
+    pub fn resolve_for_search(self) -> ResolvedPopupSurface {
+        match self {
+            Self::Auto | Self::Hybrid | Self::InWindow => ResolvedPopupSurface::InWindow,
+            Self::FloatingWindow => ResolvedPopupSurface::FloatingWindow,
+        }
+    }
+
+    pub fn resolve_for_popup(self) -> ResolvedPopupSurface {
+        match self {
+            Self::Auto => {
+                if cfg!(target_os = "linux") {
+                    ResolvedPopupSurface::InWindow
+                } else {
+                    ResolvedPopupSurface::FloatingWindow
+                }
+            }
+            Self::Hybrid | Self::FloatingWindow => ResolvedPopupSurface::FloatingWindow,
+            Self::InWindow => ResolvedPopupSurface::InWindow,
+        }
+    }
+}
+
+/// Modifier key required to trigger hover dictionary scanning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoverScanTrigger {
+    #[default]
+    Shift,
+    Ctrl,
+    Alt,
+    /// Trigger on plain mouse hover without holding a modifier key.
+    Auto,
+}
+
+impl HoverScanTrigger {
+    pub fn matches_modifiers(self, mods: Modifiers) -> bool {
+        match self {
+            Self::Shift => mods.shift && !mods.control && !mods.alt && !mods.platform,
+            Self::Ctrl => mods.control && !mods.alt && !mods.platform,
+            Self::Alt => mods.alt && !mods.control && !mods.platform,
+            Self::Auto => !mods.control && !mods.alt && !mods.platform,
+        }
+    }
 }
 
 /// A purely visual dictionary group persisted in `ui_settings.toml`.
@@ -44,6 +117,18 @@ pub struct UiSettings {
     /// Legacy per-profile dictionary groups (migrated into `global_dictionary_groups` on load).
     #[serde(default)]
     pub dictionary_groups: BTreeMap<String, Vec<DictGroup>>,
+    /// Enables Yomitan-style hover lookup popups on Search and nested popups.
+    #[serde(default = "default_true")]
+    pub hover_popups_enabled: bool,
+    /// Modifier required to trigger hover lookup scanning.
+    #[serde(default)]
+    pub hover_scan_trigger: HoverScanTrigger,
+    /// Surface mode used for hover lookup popups.
+    #[serde(default)]
+    pub hover_popup_mode: HoverPopupMode,
+    /// Maximum nesting depth for recursive hover popups (clamped `1..=8`).
+    #[serde(default = "default_hover_max_depth")]
+    pub hover_max_depth: u8,
 }
 
 impl Default for UiSettings {
@@ -54,6 +139,10 @@ impl Default for UiSettings {
             global_dictionary_groups: Vec::new(),
             group_folds: BTreeMap::new(),
             dictionary_groups: BTreeMap::new(),
+            hover_popups_enabled: true,
+            hover_scan_trigger: HoverScanTrigger::Shift,
+            hover_popup_mode: HoverPopupMode::Auto,
+            hover_max_depth: default_hover_max_depth(),
         }
     }
 }
@@ -212,11 +301,48 @@ impl SharedUiSettings {
                 .insert(group_id.to_string(), collapsed);
         });
     }
+
+    pub fn hover_popups_enabled(&self) -> bool {
+        self.inner.load().hover_popups_enabled
+    }
+
+    pub fn set_hover_popups_enabled(&self, val: bool) {
+        self.update(|s| s.hover_popups_enabled = val);
+    }
+
+    pub fn hover_scan_trigger(&self) -> HoverScanTrigger {
+        self.inner.load().hover_scan_trigger
+    }
+
+    pub fn set_hover_scan_trigger(&self, val: HoverScanTrigger) {
+        self.update(|s| s.hover_scan_trigger = val);
+    }
+
+    pub fn hover_popup_mode(&self) -> HoverPopupMode {
+        self.inner.load().hover_popup_mode
+    }
+
+    pub fn set_hover_popup_mode(&self, val: HoverPopupMode) {
+        self.update(|s| s.hover_popup_mode = val);
+    }
+
+    pub fn hover_max_depth(&self) -> u8 {
+        self.inner.load().hover_max_depth.clamp(1, 8)
+    }
+
+    pub fn set_hover_max_depth(&self, val: u8) {
+        self.update(|s| s.hover_max_depth = val.clamp(1, 8));
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DictGroup, SharedUiSettings, UiSettings};
+    use gpui_kit::Modifiers;
+
+    use super::{
+        DictGroup, HoverPopupMode, HoverScanTrigger, ResolvedPopupSurface, SharedUiSettings,
+        UiSettings,
+    };
 
     #[test]
     fn defaults_to_queueing_notes_and_roundtrips_toml() {
@@ -331,5 +457,125 @@ collapsed = true
         assert!(!parsed.queue_notes_by_default);
         assert!(parsed.check_duplicates_on_open);
         assert!(parsed.dictionary_groups.is_empty());
+        assert!(parsed.hover_popups_enabled);
+        assert_eq!(parsed.hover_scan_trigger, HoverScanTrigger::Shift);
+        assert_eq!(parsed.hover_popup_mode, HoverPopupMode::Auto);
+        assert_eq!(parsed.hover_max_depth, 4);
+    }
+
+    #[test]
+    fn hover_settings_roundtrip_and_clamp_max_depth() {
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_ui_cfg_hover_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("ui_settings.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = SharedUiSettings::load_or_default(&path);
+        assert!(store.hover_popups_enabled());
+        assert_eq!(store.hover_scan_trigger(), HoverScanTrigger::Shift);
+        assert_eq!(store.hover_popup_mode(), HoverPopupMode::Auto);
+        assert_eq!(store.hover_max_depth(), 4);
+
+        store.set_hover_popups_enabled(false);
+        store.set_hover_scan_trigger(HoverScanTrigger::Alt);
+        store.set_hover_popup_mode(HoverPopupMode::InWindow);
+        store.set_hover_max_depth(99);
+        assert_eq!(store.hover_max_depth(), 8);
+
+        let reloaded = SharedUiSettings::load_or_default(&path);
+        assert!(!reloaded.hover_popups_enabled());
+        assert_eq!(reloaded.hover_scan_trigger(), HoverScanTrigger::Alt);
+        assert_eq!(reloaded.hover_popup_mode(), HoverPopupMode::InWindow);
+        assert_eq!(reloaded.hover_max_depth(), 8);
+
+        reloaded.set_hover_max_depth(0);
+        assert_eq!(reloaded.hover_max_depth(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hover_popup_mode_and_trigger_resolution() {
+        assert_eq!(
+            HoverPopupMode::Hybrid.resolve_for_search(),
+            ResolvedPopupSurface::InWindow
+        );
+        assert_eq!(
+            HoverPopupMode::Hybrid.resolve_for_popup(),
+            ResolvedPopupSurface::FloatingWindow
+        );
+        assert_eq!(
+            HoverPopupMode::InWindow.resolve_for_search(),
+            ResolvedPopupSurface::InWindow
+        );
+        assert_eq!(
+            HoverPopupMode::InWindow.resolve_for_popup(),
+            ResolvedPopupSurface::InWindow
+        );
+        assert_eq!(
+            HoverPopupMode::FloatingWindow.resolve_for_search(),
+            ResolvedPopupSurface::FloatingWindow
+        );
+        assert_eq!(
+            HoverPopupMode::FloatingWindow.resolve_for_popup(),
+            ResolvedPopupSurface::FloatingWindow
+        );
+        assert_eq!(
+            HoverPopupMode::Auto.resolve_for_search(),
+            ResolvedPopupSurface::InWindow
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                HoverPopupMode::Auto.resolve_for_popup(),
+                ResolvedPopupSurface::InWindow
+            );
+        } else {
+            assert_eq!(
+                HoverPopupMode::Auto.resolve_for_popup(),
+                ResolvedPopupSurface::FloatingWindow
+            );
+        }
+
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Default::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let shift_ctrl = Modifiers {
+            shift: true,
+            control: true,
+            ..Default::default()
+        };
+        let cmd = Modifiers {
+            platform: true,
+            ..Default::default()
+        };
+
+        assert!(!HoverScanTrigger::Shift.matches_modifiers(none));
+        assert!(HoverScanTrigger::Shift.matches_modifiers(shift));
+        assert!(!HoverScanTrigger::Shift.matches_modifiers(shift_ctrl));
+
+        assert!(HoverScanTrigger::Ctrl.matches_modifiers(ctrl));
+        assert!(HoverScanTrigger::Ctrl.matches_modifiers(shift_ctrl));
+        assert!(!HoverScanTrigger::Ctrl.matches_modifiers(alt));
+
+        assert!(HoverScanTrigger::Alt.matches_modifiers(alt));
+        assert!(!HoverScanTrigger::Alt.matches_modifiers(shift));
+
+        assert!(HoverScanTrigger::Auto.matches_modifiers(none));
+        assert!(HoverScanTrigger::Auto.matches_modifiers(shift));
+        assert!(!HoverScanTrigger::Auto.matches_modifiers(ctrl));
+        assert!(!HoverScanTrigger::Auto.matches_modifiers(alt));
+        assert!(!HoverScanTrigger::Auto.matches_modifiers(cmd));
     }
 }

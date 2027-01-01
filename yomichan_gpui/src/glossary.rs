@@ -4,7 +4,6 @@ use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window,
     assets::IconName,
-    base::SelectableText,
     component::{
         ActiveTheme, Icon, Sizable, collapsible::Collapsible, h_flex, text::TextView, v_flex,
     },
@@ -13,8 +12,9 @@ use gpui_kit::{
 use yomichan_importer::structured_content::TermGlossaryContentGroup;
 
 use crate::FastHashSet;
-use crate::css::{DomNode, Stylesheet, parse_html, render_styled_dom_with_order};
+use crate::css::{DomNode, Stylesheet, parse_html, render_styled_dom_with_hover};
 use crate::html::{GlossaryNode, extract_yomitan_query_link};
+use crate::scan_text::{ActiveScanHighlight, OnScanHover, ScanText};
 
 static EMPTY_STYLESHEET: LazyLock<Stylesheet> = LazyLock::new(Stylesheet::default);
 
@@ -61,10 +61,39 @@ pub fn render_glossary_entry_with_order(
     doc_order: &mut u64,
     cx: &App,
 ) -> AnyElement {
+    render_glossary_entry_with_hover(
+        base_id,
+        group,
+        plain_text_mode,
+        expanded_details,
+        on_link_click,
+        on_toggle_detail,
+        None,
+        None,
+        doc_order,
+        cx,
+    )
+}
+
+/// Renders a single [`TermGlossaryContentGroup`] natively in GPUI while advancing `doc_order`
+/// and wiring optional hover-scanning and scan highlight state.
+#[allow(clippy::too_many_arguments)]
+pub fn render_glossary_entry_with_hover(
+    base_id: impl Into<String>,
+    group: &TermGlossaryContentGroup,
+    plain_text_mode: bool,
+    expanded_details: &FastHashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    on_hover_scan: Option<OnScanHover>,
+    active_scan_highlight: Option<&ActiveScanHighlight>,
+    doc_order: &mut u64,
+    cx: &App,
+) -> AnyElement {
     let raw_html = group.as_html();
     if !plain_text_mode && !raw_html.trim().is_empty() {
         let dom = parse_html(raw_html);
-        return render_styled_glossary_entry_with_order(
+        return render_styled_glossary_entry_with_hover(
             base_id,
             group,
             &dom,
@@ -73,12 +102,21 @@ pub fn render_glossary_entry_with_order(
             expanded_details,
             on_link_click,
             on_toggle_detail,
+            on_hover_scan,
+            active_scan_highlight,
             doc_order,
             cx,
         );
     }
 
-    render_plain_glossary_text(&base_id.into(), group, doc_order, cx)
+    render_plain_glossary_text(
+        &base_id.into(),
+        group,
+        on_hover_scan,
+        active_scan_highlight,
+        doc_order,
+        cx,
+    )
 }
 
 /// Renders a pre-parsed [`DomNode`] slice with an optional compiled dictionary [`Stylesheet`].
@@ -124,26 +162,70 @@ pub fn render_styled_glossary_entry_with_order(
     doc_order: &mut u64,
     cx: &App,
 ) -> AnyElement {
+    render_styled_glossary_entry_with_hover(
+        base_id,
+        group,
+        parsed_dom,
+        stylesheet,
+        plain_text_mode,
+        expanded_details,
+        on_link_click,
+        on_toggle_detail,
+        None,
+        None,
+        doc_order,
+        cx,
+    )
+}
+
+/// Renders a pre-parsed [`DomNode`] slice with an optional compiled dictionary [`Stylesheet`],
+/// advancing `doc_order` and wiring optional hover-scanning and scan highlight state.
+#[allow(clippy::too_many_arguments)]
+pub fn render_styled_glossary_entry_with_hover(
+    base_id: impl Into<String>,
+    group: &TermGlossaryContentGroup,
+    parsed_dom: &[DomNode],
+    stylesheet: Option<&Stylesheet>,
+    plain_text_mode: bool,
+    expanded_details: &FastHashSet<String>,
+    on_link_click: OnGlossaryLinkClick,
+    on_toggle_detail: OnToggleDetail,
+    on_hover_scan: Option<OnScanHover>,
+    active_scan_highlight: Option<&ActiveScanHighlight>,
+    doc_order: &mut u64,
+    cx: &App,
+) -> AnyElement {
     let base_id = base_id.into();
     if !plain_text_mode && !parsed_dom.is_empty() {
-        return render_styled_dom_with_order(
+        return render_styled_dom_with_hover(
             &base_id,
             parsed_dom,
             stylesheet.unwrap_or(&EMPTY_STYLESHEET),
             expanded_details,
             on_link_click,
             on_toggle_detail,
+            on_hover_scan,
+            active_scan_highlight,
             doc_order,
             cx,
         );
     }
 
-    render_plain_glossary_text(&base_id, group, doc_order, cx)
+    render_plain_glossary_text(
+        &base_id,
+        group,
+        on_hover_scan,
+        active_scan_highlight,
+        doc_order,
+        cx,
+    )
 }
 
 fn render_plain_glossary_text(
     base_id: &str,
     group: &TermGlossaryContentGroup,
+    on_hover_scan: Option<OnScanHover>,
+    active_scan_highlight: Option<&ActiveScanHighlight>,
     doc_order: &mut u64,
     cx: &App,
 ) -> AnyElement {
@@ -151,17 +233,20 @@ fn render_plain_glossary_text(
     let fg = cx.theme().foreground;
     let order = *doc_order;
     *doc_order = doc_order.saturating_add(1);
+    let elem_id = ElementId::Name(format!("{base_id}-plain").into());
+    let scan_highlight = active_scan_highlight
+        .filter(|h| h.span_id == elem_id)
+        .map(|h| h.range.clone());
     div()
         .w_full()
         .min_w(px(0.0))
         .text_sm()
         .text_color(fg)
         .child(
-            SelectableText::new(
-                ElementId::Name(format!("{base_id}-plain").into()),
-                SharedString::from(plain.to_string()),
-            )
-            .document_order(order),
+            ScanText::new(elem_id, SharedString::from(plain.to_string()))
+                .document_order(order)
+                .scan_highlight(scan_highlight)
+                .on_hover_scan(on_hover_scan),
         )
         .into_any_element()
 }

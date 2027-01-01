@@ -230,6 +230,14 @@ impl AppShell {
         self.cached_ext_running_count = self.ext_mgr.running_count();
     }
 
+    /// Returns the currently selected dictionary entry in the Search view, if any.
+    pub fn selected_entry_snapshot(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<yomichan_ipc::SelectedEntrySnapshot> {
+        self.search_view.read(cx).selected_entry_snapshot(cx)
+    }
+
     /// Switches to the Search page and executes `query` immediately.
     pub fn open_search_query(
         &mut self,

@@ -4,10 +4,9 @@ use std::time::Duration;
 
 use gpui_kit::{
     AnyElement, App, AsyncApp, AsyncWindowContext, ClipboardItem, Context, ElementId,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window,
     assets::IconName,
-    base::SelectableText,
     component::{
         ActiveTheme, Colorize as _, Icon, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -33,9 +32,10 @@ use crate::audio_picker::{
 use crate::term_audio::{SourceEntryState, SourceMenuItem};
 use crate::css::DomNode;
 use crate::glossary::{
-    OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry_with_order,
-    render_styled_glossary_entry_with_order,
+    OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry_with_hover,
+    render_styled_glossary_entry_with_hover,
 };
+use crate::scan_text::{ActiveScanHighlight, OnScanHover, ScanText};
 use crate::service::{SharedYomichan, StylesheetMap};
 use crate::toast::push_toast;
 use crate::{FastHashMap, FastHashSet};
@@ -130,6 +130,9 @@ pub(super) struct EntryCardView {
     selected_audio_url: Option<String>,
     expanded_details: FastHashSet<String>,
     inflections_expanded: bool,
+    hover_scan_enabled: bool,
+    scan_highlight: Option<ActiveScanHighlight>,
+    selected: bool,
     parent: WeakEntity<LookupResultsView>,
 }
 
@@ -148,11 +151,15 @@ impl EntryCardView {
         existing_anki_terms: &FastHashSet<String>,
         drafted_terms: &FastHashSet<String>,
         session_mined: &FastHashMap<String, SessionTermActivity>,
+        hover_scan_enabled: bool,
+        scan_highlight: Option<ActiveScanHighlight>,
+        selected: bool,
         parent: WeakEntity<LookupResultsView>,
     ) -> Self {
         let exists_in_anki = entry_matches_terms(&entry, existing_anki_terms);
         let is_in_drafts = entry_matches_terms(&entry, drafted_terms);
         let session_activity = SharedSessionMinedTerms::lookup_entry_activity(&entry, session_mined);
+        let scoped_highlight = scan_highlight.filter(|h| Self::span_belongs_to_card(card_gen, &h.span_id));
         Self {
             card_gen,
             entry_idx,
@@ -176,7 +183,51 @@ impl EntryCardView {
             selected_audio_url: None,
             expanded_details: FastHashSet::new(),
             inflections_expanded: false,
+            hover_scan_enabled,
+            scan_highlight: scoped_highlight,
+            selected,
             parent,
+        }
+    }
+
+    fn span_belongs_to_card(card_gen: u64, span_id: &ElementId) -> bool {
+        match span_id {
+            ElementId::Name(name) => {
+                let s = name.as_ref();
+                let p1 = format!("hw-term-{card_gen}-");
+                let p2 = format!("hw-reading-{card_gen}-");
+                let p3 = format!("gloss-{card_gen}-");
+                s.starts_with(&p1) || s.starts_with(&p2) || s.starts_with(&p3)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn set_selected(&mut self, selected: bool, cx: &mut Context<Self>) {
+        if self.selected != selected {
+            self.selected = selected;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_hover_scan_enabled(&mut self, val: bool, cx: &mut Context<Self>) {
+        if self.hover_scan_enabled != val {
+            self.hover_scan_enabled = val;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_scan_highlight(
+        &mut self,
+        highlight: Option<&ActiveScanHighlight>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = highlight
+            .filter(|h| Self::span_belongs_to_card(self.card_gen, &h.span_id))
+            .cloned();
+        if self.scan_highlight != next {
+            self.scan_highlight = next;
+            cx.notify();
         }
     }
 
@@ -623,6 +674,15 @@ impl Render for EntryCardView {
         let is_in_drafts = self.is_in_drafts;
         let anki_status = self.anki_status.as_deref();
 
+        let on_hover_scan: Option<OnScanHover> = self.hover_scan_enabled.then(|| {
+            let parent_for_scan = self.parent.clone();
+            Arc::new(move |hit, _window: &mut Window, cx: &mut App| {
+                let _ = parent_for_scan.update(cx, |_, cx| {
+                    cx.emit(LookupResultsEvent::HoverScan(hit));
+                });
+            }) as OnScanHover
+        });
+
         let mut doc_order = (entry_idx as u64).saturating_mul(100_000);
         let mut headwords_group = h_flex().flex_wrap().items_baseline().gap_2();
         for (hw_idx, hw) in entry.headwords.iter().take(4).enumerate() {
@@ -632,42 +692,58 @@ impl Render for EntryCardView {
             }
             let term_order = doc_order;
             doc_order = doc_order.saturating_add(1);
+            let term_id = ElementId::Name(
+                format!(
+                    "hw-term-{}-{}-{}-{}",
+                    self.card_gen, history_depth, entry_idx, hw_idx
+                )
+                .into(),
+            );
+            let term_highlight = self
+                .scan_highlight
+                .as_ref()
+                .filter(|h| h.span_id == term_id)
+                .map(|h| h.range.clone());
             hw_block = hw_block.child(
                 div()
                     .text_lg()
                     .font_weight(gpui_kit::FontWeight::BOLD)
                     .text_color(fg)
                     .child(
-                        SelectableText::new(
-                            ElementId::Name(
-                                format!(
-                                    "hw-term-{}-{}-{}-{}",
-                                    self.card_gen, history_depth, entry_idx, hw_idx
-                                )
-                                .into(),
-                            ),
-                            SharedString::from(hw.term.clone()),
-                        )
-                        .document_order(term_order),
+                        ScanText::new(term_id, SharedString::from(hw.term.clone()))
+                            .document_order(term_order)
+                            .scan_highlight(term_highlight)
+                            .on_hover_scan(on_hover_scan.clone()),
                     ),
             );
             if !hw.reading.is_empty() && hw.reading != hw.term {
                 let reading_order = doc_order;
                 doc_order = doc_order.saturating_add(1);
+                let reading_id = ElementId::Name(
+                    format!(
+                        "hw-reading-{}-{}-{}-{}",
+                        self.card_gen, history_depth, entry_idx, hw_idx
+                    )
+                    .into(),
+                );
+                let reading_highlight = self
+                    .scan_highlight
+                    .as_ref()
+                    .filter(|h| h.span_id == reading_id)
+                    .map(|h| h.range.clone());
                 hw_block = hw_block.child(
-                    div().text_sm().text_color(muted).child(
-                        SelectableText::new(
-                            ElementId::Name(
-                                format!(
-                                    "hw-reading-{}-{}-{}-{}",
-                                    self.card_gen, history_depth, entry_idx, hw_idx
-                                )
-                                .into(),
-                            ),
-                            SharedString::from(format!("【{}】", hw.reading)),
+                    h_flex()
+                        .items_baseline()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("【")
+                        .child(
+                            ScanText::new(reading_id, SharedString::from(hw.reading.clone()))
+                                .document_order(reading_order)
+                                .scan_highlight(reading_highlight)
+                                .on_hover_scan(on_hover_scan.clone()),
                         )
-                        .document_order(reading_order),
-                    ),
+                        .child("】"),
                 );
             }
             headwords_group = headwords_group.child(hw_block);
@@ -1104,7 +1180,7 @@ impl Render for EntryCardView {
                     self.card_gen
                 );
                 let gloss_el = match parsed_groups.and_then(|groups| groups.get(g_idx)) {
-                    Some(parsed_dom) => render_styled_glossary_entry_with_order(
+                    Some(parsed_dom) => render_styled_glossary_entry_with_hover(
                         base_id,
                         group,
                         parsed_dom,
@@ -1113,16 +1189,20 @@ impl Render for EntryCardView {
                         &self.expanded_details,
                         on_link_click.clone(),
                         on_toggle_detail.clone(),
+                        on_hover_scan.clone(),
+                        self.scan_highlight.as_ref(),
                         &mut doc_order,
                         cx,
                     ),
-                    None => render_glossary_entry_with_order(
+                    None => render_glossary_entry_with_hover(
                         base_id,
                         group,
                         self.plain_text_mode,
                         &self.expanded_details,
                         on_link_click.clone(),
                         on_toggle_detail.clone(),
+                        on_hover_scan.clone(),
+                        self.scan_highlight.as_ref(),
                         &mut doc_order,
                         cx,
                     ),
@@ -1139,17 +1219,45 @@ impl Render for EntryCardView {
             );
         }
 
-        v_flex()
+        let primary = cx.theme().primary;
+        let card_border = if self.selected {
+            primary.mix_oklab(border, 0.45)
+        } else {
+            border
+        };
+        let parent_for_select = self.parent.clone();
+        let select_idx = self.entry_idx;
+
+        let mut card = v_flex()
+            .id(("entry-card", self.card_gen))
+            .relative()
             .w_full()
             .gap_1p5()
             .p_2p5()
             .rounded_lg()
             .border_1()
-            .border_color(border)
+            .border_color(card_border)
             .bg(secondary)
-            .child(top_bar)
-            .child(meta_row)
-            .child(defs_col)
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let _ = parent_for_select.update(cx, |v, cx| {
+                    v.select_entry(select_idx, cx);
+                });
+            });
+
+        if self.selected {
+            card = card.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_1p5()
+                    .bottom_1p5()
+                    .w(px(3.0))
+                    .rounded_full()
+                    .bg(primary),
+            );
+        }
+
+        card.child(top_bar).child(meta_row).child(defs_col)
     }
 }
 

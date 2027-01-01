@@ -20,6 +20,7 @@ use rapidhash::{HashMapExt as _, HashSetExt as _};
 use yomichan_rs::TermDictionaryEntry;
 
 use crate::anki_cache::{SessionTermActivity, SharedAnkiTermCache, SharedSessionMinedTerms};
+use crate::scan_text::{ActiveScanHighlight, ScanHoverHit};
 use crate::service::{LookupOutcome, SharedYomichan, StylesheetMap, parse_outcome_doms};
 use crate::{FastHashMap, FastHashSet};
 
@@ -49,11 +50,30 @@ pub enum LookupResultsEvent {
     },
     /// User clicked "View in Anki" / the "In Anki" button to browse notes in Anki.
     OpenInAnki { term: String },
+    /// Pointer moved over (or exited) a character in a hover-scannable span.
+    HoverScan(Option<ScanHoverHit>),
 }
 
 struct HistoryEntry {
     outcome: LookupOutcome,
     cards: Vec<Entity<EntryCardView>>,
+    selected_index: usize,
+}
+
+fn clamp_selected_index(idx: usize, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        idx.min(len - 1)
+    }
+}
+
+fn step_selected_index(current: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let max_idx = (len - 1) as isize;
+    (current.min(len - 1) as isize + delta).clamp(0, max_idx) as usize
 }
 
 /// Pure-GPUI dictionary entry viewer with Monokakido-style recursive lookup history,
@@ -68,6 +88,8 @@ pub struct LookupResultsView {
     stylesheets: Arc<StylesheetMap>,
     queue_notes_by_default: bool,
     plain_text_mode: bool,
+    hover_scan_enabled: bool,
+    active_scan_highlight: Option<ActiveScanHighlight>,
     next_card_gen: u64,
 }
 
@@ -97,6 +119,8 @@ impl LookupResultsView {
             stylesheets,
             queue_notes_by_default: true,
             plain_text_mode: false,
+            hover_scan_enabled: false,
+            active_scan_highlight: None,
             next_card_gen: 1,
         };
         view.sync_cached_globals(cx);
@@ -174,12 +198,19 @@ impl LookupResultsView {
                     &self.existing_anki_terms,
                     &self.drafted_terms,
                     &self.session_mined,
+                    self.hover_scan_enabled,
+                    self.active_scan_highlight.clone(),
+                    entry_idx == 0,
                     parent.clone(),
                 )
             });
             cards.push(card);
         }
-        HistoryEntry { outcome, cards }
+        HistoryEntry {
+            outcome,
+            cards,
+            selected_index: 0,
+        }
     }
 
     fn sync_current_cards_state(&self, cx: &mut Context<Self>) {
@@ -191,6 +222,8 @@ impl LookupResultsView {
             let s = Arc::clone(&self.stylesheets);
             let plain = self.plain_text_mode;
             let queue = self.queue_notes_by_default;
+            let hover_scan = self.hover_scan_enabled;
+            let scan_hl = self.active_scan_highlight.clone();
             let existing = &self.existing_anki_terms;
             let drafted = &self.drafted_terms;
             let session_mined = &self.session_mined;
@@ -198,11 +231,53 @@ impl LookupResultsView {
                 c.set_stylesheets(s, cx);
                 c.set_plain_text_mode(plain, cx);
                 c.set_queue_notes_by_default(queue, cx);
+                c.set_hover_scan_enabled(hover_scan, cx);
+                c.set_scan_highlight(scan_hl.as_ref(), cx);
+                c.set_selected(idx == current.selected_index, cx);
                 c.set_anki_status(status, cx);
                 c.sync_existing_anki_terms(existing, cx);
                 c.sync_drafted_terms(drafted, cx);
                 c.sync_session_mined(session_mined, cx);
             });
+        }
+    }
+
+    /// Enables or disables character-level hover scanning on all entry cards.
+    pub fn set_hover_scan_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.hover_scan_enabled != enabled {
+            self.hover_scan_enabled = enabled;
+            if !enabled {
+                self.active_scan_highlight = None;
+            }
+            if let Some(current) = self.history.last() {
+                for card in &current.cards {
+                    let hl = self.active_scan_highlight.as_ref();
+                    card.update(cx, |c, cx| {
+                        c.set_hover_scan_enabled(enabled, cx);
+                        if !enabled {
+                            c.set_scan_highlight(hl, cx);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Highlights the currently scanned/matched byte range inside a single span (or clears it).
+    pub fn set_scan_highlight(
+        &mut self,
+        highlight: Option<ActiveScanHighlight>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_scan_highlight == highlight {
+            return;
+        }
+        self.active_scan_highlight = highlight;
+        if let Some(current) = self.history.last() {
+            for card in &current.cards {
+                let hl = self.active_scan_highlight.as_ref();
+                card.update(cx, |c, cx| c.set_scan_highlight(hl, cx));
+            }
         }
     }
 
@@ -310,6 +385,7 @@ impl LookupResultsView {
         self.history.clear();
         self.sentence_context = sentence;
         self.anki_status.clear();
+        self.active_scan_highlight = None;
         if !self.sync_cached_globals(cx) {
             self.existing_anki_terms = Arc::new(FastHashSet::new());
         }
@@ -323,6 +399,7 @@ impl LookupResultsView {
         self.history.clear();
         self.sentence_context = None;
         self.anki_status.clear();
+        self.active_scan_highlight = None;
         if !self.sync_cached_globals(cx) {
             self.existing_anki_terms = Arc::new(FastHashSet::new());
         }
@@ -333,6 +410,7 @@ impl LookupResultsView {
     pub fn push_recursive_result(&mut self, outcome: LookupOutcome, cx: &mut Context<Self>) {
         self.ensure_stylesheets_synced(cx);
         self.anki_status.clear();
+        self.active_scan_highlight = None;
         if !self.sync_cached_globals(cx) {
             self.existing_anki_terms = Arc::new(FastHashSet::new());
         }
@@ -347,6 +425,7 @@ impl LookupResultsView {
         if self.history.len() > 1 {
             self.history.pop();
             self.anki_status.clear();
+            self.active_scan_highlight = None;
             if !self.sync_cached_globals(cx) {
                 self.existing_anki_terms = Arc::new(FastHashSet::new());
             }
@@ -422,6 +501,82 @@ impl LookupResultsView {
                 }
             }
         }
+    }
+
+    /// Returns the clamped index of the currently selected entry card.
+    pub fn selected_index(&self) -> usize {
+        self.history
+            .last()
+            .map(|h| clamp_selected_index(h.selected_index, h.outcome.entries.len()))
+            .unwrap_or(0)
+    }
+
+    /// Returns the currently selected dictionary entry (falling back to index 0).
+    pub fn selected_entry(&self) -> Option<&TermDictionaryEntry> {
+        let h = self.history.last()?;
+        let idx = clamp_selected_index(h.selected_index, h.outcome.entries.len());
+        h.outcome
+            .entries
+            .get(idx)
+            .or_else(|| h.outcome.entries.first())
+    }
+
+    /// Returns `(entry_idx, entry, query, matched_text, sentence)` for the active selection.
+    pub fn selected_entry_snapshot(
+        &self,
+    ) -> Option<(usize, TermDictionaryEntry, String, String, Option<String>)> {
+        let h = self.history.last()?;
+        let idx = clamp_selected_index(h.selected_index, h.outcome.entries.len());
+        let entry = h.outcome.entries.get(idx)?.clone();
+        Some((
+            idx,
+            entry,
+            h.outcome.query.clone(),
+            h.outcome.matched_text.clone(),
+            self.sentence_context.clone(),
+        ))
+    }
+
+    /// Selects the entry card at `idx` (clamped to the current result list).
+    pub fn select_entry(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(current) = self.history.last_mut() else {
+            return;
+        };
+        if current.cards.is_empty() {
+            return;
+        }
+        let next = clamp_selected_index(idx, current.cards.len());
+        let prev = clamp_selected_index(current.selected_index, current.cards.len());
+        if prev == next {
+            return;
+        }
+        current.selected_index = next;
+        let prev_card = current.cards.get(prev).cloned();
+        let next_card = current.cards.get(next).cloned();
+        if let Some(card) = prev_card {
+            card.update(cx, |c, cx| c.set_selected(false, cx));
+        }
+        if let Some(card) = next_card {
+            card.update(cx, |c, cx| c.set_selected(true, cx));
+        }
+        cx.notify();
+    }
+
+    /// Moves the selected entry card by `delta` positions (clamped to bounds).
+    pub fn select_delta(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some(current) = self.history.last() else {
+            return false;
+        };
+        if current.cards.is_empty() {
+            return false;
+        }
+        let prev = clamp_selected_index(current.selected_index, current.cards.len());
+        let next = step_selected_index(prev, delta, current.cards.len());
+        if next == prev {
+            return false;
+        }
+        self.select_entry(next, cx);
+        true
     }
 
     /// Returns the currently visible [`LookupOutcome`], if any.
@@ -560,5 +715,24 @@ impl Render for LookupResultsView {
                     .child(list),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_selected_index, step_selected_index};
+
+    #[test]
+    fn clamps_and_steps_selected_entry_index() {
+        assert_eq!(clamp_selected_index(5, 0), 0);
+        assert_eq!(clamp_selected_index(5, 3), 2);
+        assert_eq!(clamp_selected_index(1, 3), 1);
+
+        assert_eq!(step_selected_index(0, -1, 3), 0);
+        assert_eq!(step_selected_index(0, 1, 3), 1);
+        assert_eq!(step_selected_index(1, 1, 3), 2);
+        assert_eq!(step_selected_index(2, 1, 3), 2);
+        assert_eq!(step_selected_index(2, -1, 3), 1);
+        assert_eq!(step_selected_index(0, 1, 0), 0);
     }
 }

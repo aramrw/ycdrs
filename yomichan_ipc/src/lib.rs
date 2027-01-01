@@ -20,7 +20,8 @@ pub use extension_server::{ExtensionActionHandler, ExtensionActionServer, send_e
 pub use protocol::{
     CardUpdated, DEFAULT_IPC_HOST, DEFAULT_IPC_PORT, DraftNotePayload, ExtensionActionRequest,
     ExtensionActionResponse, ExtensionPopupState, HoverMatch, IpcError, IpcRequest, IpcResponse,
-    IpcResult, SLOT_POPUP_HEADER, SLOT_SEARCH_HEADER, SLOT_SENTENCE_TOOLBAR, UiActionContext,
-    UiActionDescriptor, UpdateLastCardTarget, default_ipc_addr,
+    IpcResult, SLOT_POPUP_HEADER, SLOT_SEARCH_HEADER, SLOT_SENTENCE_TOOLBAR,
+    SelectedEntrySnapshot, SelectedEntrySource, UiActionContext, UiActionDescriptor,
+    UpdateLastCardTarget, default_ipc_addr,
 };
 pub use server::{IpcServer, RequestHandler};

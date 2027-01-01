@@ -34,7 +34,7 @@ use crate::drafts::{DraftNote, DraftRevision, format_relative_time};
 use crate::glossary::{
     OnGlossaryLinkClick, OnToggleDetail, render_glossary_entry, render_styled_glossary_entry,
 };
-use crate::lookup_view::badges::{dictionary_tag, inflection_tag};
+use crate::lookup_view::badges::{dictionary_tag, frequency_tag, inflection_tag};
 use crate::service::StylesheetMap;
 
 use super::super::AnkiView;
@@ -87,8 +87,8 @@ fn revision_diff_summary(rev: &DraftRevision, newer: RevisionCompareTarget<'_>) 
     }
 }
 
-fn render_entry_deinflections(entry: &TermDictionaryEntry) -> Option<AnyElement> {
-    let mut seen = FastHashSet::new();
+fn render_entry_metadata_badges(entry: &TermDictionaryEntry) -> Option<AnyElement> {
+    let mut seen_chains = FastHashSet::new();
     let chains: Vec<String> = entry
         .inflection_rule_chain_candidates
         .iter()
@@ -100,14 +100,34 @@ fn render_entry_deinflections(entry: &TermDictionaryEntry) -> Option<AnyElement>
                 .collect::<Vec<_>>()
                 .join(" → ")
         })
-        .filter(|chain| !chain.is_empty() && seen.insert(chain.clone()))
+        .filter(|chain| !chain.is_empty() && seen_chains.insert(chain.clone()))
         .collect();
-    if chains.is_empty() {
+
+    let mut seen_freqs = FastHashSet::new();
+    let freqs: Vec<(&str, i64, Option<&str>)> = entry
+        .frequencies
+        .iter()
+        .filter_map(|freq| {
+            let alias = if freq.dictionary_alias.is_empty() {
+                freq.dictionary.as_str()
+            } else {
+                freq.dictionary_alias.as_str()
+            };
+            let display = freq.display_value.as_deref();
+            let key = (alias, freq.frequency, display);
+            seen_freqs.insert(key).then_some((alias, freq.frequency, display))
+        })
+        .collect();
+
+    if chains.is_empty() && freqs.is_empty() {
         return None;
     }
     let mut row = h_flex().w_full().flex_wrap().items_center().gap_1();
     for chain in chains {
         row = row.child(inflection_tag(&chain));
+    }
+    for (alias, rank, display) in freqs {
+        row = row.child(frequency_tag(alias, rank, display));
     }
     Some(row.into_any_element())
 }
@@ -474,11 +494,35 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         })
     };
 
+    let picker_open = modal.term_picker.is_some();
     let word_card = h_flex()
         .w_full()
         .items_start()
         .gap_2()
         .child(word_field)
+        .when(!read_only, |el| {
+            let browse_btn = Button::new("draft-modal-browse-entries")
+                .xsmall()
+                .mt_2()
+                .icon(Icon::new(IconName::Layers))
+                .tooltip("Switch dictionary entry for this word");
+            let browse_btn = if picker_open {
+                browse_btn.primary()
+            } else {
+                browse_btn.outline()
+            };
+            el.child(browse_btn.on_click(cx.listener(|this, _, _, cx| {
+                let Some(modal) = this.modal.as_ref() else {
+                    return;
+                };
+                if modal.term_picker.is_some() {
+                    this.clear_modal_term_picker(cx);
+                } else {
+                    let current = modal.term_search.read(cx).value(cx);
+                    this.start_modal_term_lookup(current, cx);
+                }
+            })))
+        })
         .when(show_reading, |el| {
             el.child(
                 div()
@@ -501,7 +545,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
     } else {
         modal.parsed_doms.as_ref()
     };
-    let deinflections_row = active_entry.and_then(render_entry_deinflections);
+    let entry_meta_row = active_entry.and_then(render_entry_metadata_badges);
 
     let mut media_sentence_row = h_flex().w_full().items_start().gap_3();
 
@@ -840,8 +884,8 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
                     .child(cand_header);
 
                 if is_expanded {
-                    if let Some(inflections) = render_entry_deinflections(entry) {
-                        cand_card = cand_card.child(inflections);
+                    if let Some(meta_row) = render_entry_metadata_badges(entry) {
+                        cand_card = cand_card.child(meta_row);
                     }
                     let parsed_defs = picker
                         .parsed_doms
@@ -957,7 +1001,7 @@ pub fn render_draft_modal(view: &AnkiView, cx: &mut Context<AnkiView>) -> AnyEle
         .gap_3()
         .when_some(preview_banner, |col, banner| col.child(banner))
         .child(word_card)
-        .when_some(deinflections_row, |col, row| col.child(row))
+        .when_some(entry_meta_row, |col, row| col.child(row))
         .child(media_sentence_row)
         .child(def_card)
         .child(tags_section)

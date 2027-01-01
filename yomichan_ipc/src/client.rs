@@ -3,7 +3,8 @@ use std::time::Duration;
 use crate::anchor::PopupAnchor;
 use crate::protocol::{
     AnkiNoteMatch, CardUpdated, DraftNotePayload, ExtensionPopupState, HoverMatch, IpcError,
-    IpcRequest, IpcResponse, IpcResult, UiActionContext, UiActionDescriptor, UpdateLastCardTarget,
+    IpcRequest, IpcResponse, IpcResult, SelectedEntrySnapshot, UiActionContext, UiActionDescriptor,
+    UpdateLastCardTarget,
 };
 use crate::transport::send_ndjson_request;
 
@@ -306,6 +307,16 @@ impl IpcClient {
             IpcResponse::Error { message } => Err(IpcError::Remote(message)),
             other => Err(IpcError::UnexpectedResponse(format!(
                 "unexpected get_extension_popup_state response: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn get_selected_entry(&self) -> IpcResult<Option<SelectedEntrySnapshot>> {
+        match self.send(&IpcRequest::GetSelectedEntry)? {
+            IpcResponse::SelectedEntry { selection } => Ok(selection),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected get_selected_entry response: {other:?}"
             ))),
         }
     }

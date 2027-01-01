@@ -79,7 +79,7 @@ pub fn render_header(view: &SearchView, cx: &mut Context<SearchView>) -> AnyElem
 
     let current_text = view.current_query_text(cx);
     let current_target = view.active_segment_text();
-    let current_hint = view.active_definition_hint();
+    let current_hint = view.active_definition_hint(cx);
     let source_lang = view.lang_label.clone();
     let active_profile = view.active_profile.clone();
 
@@ -126,6 +126,7 @@ pub fn render_header(view: &SearchView, cx: &mut Context<SearchView>) -> AnyElem
                 definition_hint: hint.clone(),
                 anchor: Some(anchor),
                 auto_pin: false,
+                surrounding_context: None,
             };
             let reg_bg = reg.clone();
             cx.background_executor()

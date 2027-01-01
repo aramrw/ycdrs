@@ -359,6 +359,7 @@ mod tests {
             definition_hint: None,
             anchor: None,
             auto_pin: false,
+            surrounding_context: None,
         });
         assert!(res.is_err());
         assert!(reg.list(None).is_empty());

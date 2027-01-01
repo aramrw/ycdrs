@@ -3,13 +3,15 @@ mod lookup;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::time::Duration;
 
 use tokio::sync::mpsc as async_mpsc;
 use yomichan_gpui::{
     LookupOutcome, PendingNotesDb, SharedLastMinedTarget, SharedSessionMinedTerms,
     SharedUiActionRegistry, SharedUiSettings, SharedYomichan, lookup_at_byte_offset, lookup_text,
 };
-use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor};
+use yomichan_ipc::{IpcRequest, IpcResponse, PopupAnchor, SelectedEntrySnapshot};
 
 use lookup::resolve_offset_lookup;
 
@@ -38,6 +40,9 @@ pub(crate) enum HostUiEvent {
     RestorePopup,
     RefreshDrafts,
     UiActionsChanged,
+    GetSelectedEntry {
+        reply: SyncSender<Option<SelectedEntrySnapshot>>,
+    },
 }
 
 /// Shared host state passed into the loopback IPC request handler.
@@ -243,6 +248,16 @@ impl IpcContext {
                     pinned: state.pinned,
                     active: state.active,
                 }
+            }
+            IpcRequest::GetSelectedEntry => {
+                let (reply, rx) = std::sync::mpsc::sync_channel(1);
+                let selection = if self.ui_tx.send(HostUiEvent::GetSelectedEntry { reply }).is_ok()
+                {
+                    rx.recv_timeout(Duration::from_millis(250)).ok().flatten()
+                } else {
+                    None
+                };
+                IpcResponse::SelectedEntry { selection }
             }
             IpcRequest::AppendPinnedPopupText { text } => {
                 let prev_version = self.ui_actions.version();

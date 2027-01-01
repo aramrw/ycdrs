@@ -103,6 +103,10 @@ pub struct UiActionContext {
     pub anchor: Option<PopupAnchor>,
     #[serde(default)]
     pub auto_pin: bool,
+    /// Optional surrounding dialogue lines (e.g. preceding/following subtitles from `mpv`)
+    /// passed as read-only disambiguation context without altering `text`.
+    #[serde(default)]
+    pub surrounding_context: Option<String>,
 }
 
 /// Draft Anki note sent by an extension to be queued or pushed by `yomichan-app`.
@@ -147,6 +151,26 @@ pub struct ExtensionPopupState {
     pub pinned: bool,
     #[serde(default)]
     pub active: bool,
+}
+
+/// Which host view supplied a [`SelectedEntrySnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedEntrySource {
+    Popup,
+    Search,
+}
+
+/// Currently selected dictionary entry in `yomichan-app`'s active popup or Search view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelectedEntrySnapshot {
+    pub source: SelectedEntrySource,
+    pub entry_idx: usize,
+    pub entry: TermDictionaryEntry,
+    pub query: String,
+    pub matched_text: String,
+    #[serde(default)]
+    pub sentence: Option<String>,
 }
 
 /// Request message sent over `yomichan_ipc`.
@@ -230,6 +254,7 @@ pub enum IpcRequest {
         context: UiActionContext,
     },
     GetExtensionPopupState,
+    GetSelectedEntry,
     AppendPinnedPopupText {
         text: String,
     },
@@ -282,6 +307,10 @@ pub enum IpcResponse {
         open: bool,
         pinned: bool,
         active: bool,
+    },
+    SelectedEntry {
+        #[serde(default)]
+        selection: Option<SelectedEntrySnapshot>,
     },
     PopupUpdated {
         updated: bool,

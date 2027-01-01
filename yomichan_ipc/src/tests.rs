@@ -108,6 +108,7 @@ fn tcp_ipc_roundtrip_and_invalid_json() {
             pinned: true,
             active: false,
         },
+        IpcRequest::GetSelectedEntry => IpcResponse::SelectedEntry { selection: None },
         IpcRequest::AppendPinnedPopupText { text } => {
             assert_eq!(text, "und dann ging er.");
             IpcResponse::PopupUpdated { updated: true }
@@ -522,6 +523,7 @@ fn ui_actions_and_extension_action_server_roundtrip() {
                     },
                 }
             }
+            IpcRequest::GetSelectedEntry => IpcResponse::SelectedEntry { selection: None },
             IpcRequest::AppendPinnedPopupText { text } => {
                 match send_extension_action(
                     &endpoint,
@@ -577,6 +579,7 @@ fn ui_actions_and_extension_action_server_roundtrip() {
             definition_hint: None,
             anchor: None,
             auto_pin: false,
+            surrounding_context: Some("Previous lines:\n- Hola".to_string()),
         })
         .expect("invoke ui action");
 
@@ -732,4 +735,76 @@ fn compute_popup_origin_below_prefers_below_when_space_permits() {
         1080.0,
     );
     assert_eq!((x, y), (170.0, 78.0));
+}
+
+#[test]
+fn ui_action_context_defaults_surrounding_context_for_legacy_json() {
+    let legacy = r#"{
+        "action_id": "ollama.open",
+        "slot": "sentence.toolbar",
+        "text": "¡Vacinante!"
+    }"#;
+    let ctx: UiActionContext = serde_json::from_str(legacy).expect("parse legacy UiActionContext");
+    assert_eq!(ctx.surrounding_context, None);
+    assert!(!ctx.auto_pin);
+}
+
+#[test]
+fn get_selected_entry_roundtrip_some_and_none() {
+    use crate::{SelectedEntrySnapshot, SelectedEntrySource};
+    use yomichan_rs::TermDictionaryEntry;
+
+    let sample_entry: TermDictionaryEntry = serde_json::from_value(serde_json::json!({
+        "entry_type": "term",
+        "is_primary": true,
+        "text_processor_rule_chain_candidates": [],
+        "inflection_rule_chain_candidates": [],
+        "score": 0,
+        "frequency_order": 0,
+        "dictionary_alias": "wty",
+        "dictionary_index": 0,
+        "source_term_exact_match_count": 1,
+        "match_primary_reading": true,
+        "max_original_text_length": 6,
+        "headwords": [],
+        "definitions": [],
+        "pronunciations": [],
+        "frequencies": []
+    }))
+    .expect("construct TermDictionaryEntry");
+    let expected = SelectedEntrySnapshot {
+        source: SelectedEntrySource::Popup,
+        entry_idx: 1,
+        entry: sample_entry,
+        query: "suelta".to_string(),
+        matched_text: "suelta".to_string(),
+        sentence: Some("no me suelta".to_string()),
+    };
+
+    let expected_srv = expected.clone();
+    let call = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_srv = call.clone();
+    let server = IpcServer::start(
+        "127.0.0.1:0",
+        std::sync::Arc::new(move |req| match req {
+            IpcRequest::GetSelectedEntry => {
+                let n = call_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    IpcResponse::SelectedEntry {
+                        selection: Some(expected_srv.clone()),
+                    }
+                } else {
+                    IpcResponse::SelectedEntry { selection: None }
+                }
+            }
+            _ => IpcResponse::Error {
+                message: "unexpected".to_string(),
+            },
+        }),
+    )
+    .expect("start server");
+
+    let client = IpcClient::new(server.local_addr().to_string());
+    assert_eq!(client.get_selected_entry().unwrap(), Some(expected));
+    assert_eq!(client.get_selected_entry().unwrap(), None);
 }

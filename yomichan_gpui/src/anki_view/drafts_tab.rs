@@ -233,7 +233,15 @@ pub fn render_drafts_tab(view: &AnkiView, window: &Window, cx: &mut Context<Anki
 
         let has_badges =
             draft.has_audio() || draft.has_image() || draft.revision_count > 0 || !draft.tags.is_empty();
-        let mut badges = h_flex().flex_wrap().items_center().gap_1().mt_auto().pt_1();
+        let mut badges = h_flex()
+            .w_full()
+            .min_w(gpui_kit::px(0.0))
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .mt_auto()
+            .pt_1()
+            .overflow_hidden();
         if draft.has_audio() {
             badges = badges.child(Tag::color(ColorName::Blue).small().child("Audio"));
         }
@@ -251,7 +259,15 @@ pub fn render_drafts_tab(view: &AnkiView, window: &Window, cx: &mut Context<Anki
             badges = badges.child(
                 Tag::secondary()
                     .small()
-                    .child(SharedString::from(tag.clone())),
+                    .max_w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w(gpui_kit::px(0.0))
+                            .max_w_full()
+                            .truncate()
+                            .child(SharedString::from(tag.clone())),
+                    ),
             );
         }
 
@@ -300,6 +316,7 @@ pub fn render_drafts_tab(view: &AnkiView, window: &Window, cx: &mut Context<Anki
                 .w_full()
                 .h_full()
                 .min_w(gpui_kit::px(0.0))
+                .overflow_hidden()
                 .gap_1p5()
                 .p_3()
                 .rounded_lg()
@@ -488,7 +505,15 @@ fn render_deleted_drafts_tab(
                     })),
             );
 
-        let mut footer_badges = h_flex().flex_wrap().items_center().gap_1().mt_auto().pt_1();
+        let mut footer_badges = h_flex()
+            .w_full()
+            .min_w(gpui_kit::px(0.0))
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .mt_auto()
+            .pt_1()
+            .overflow_hidden();
         if let Some(ts) = draft.deleted_at {
             footer_badges = footer_badges.child(
                 Tag::secondary()
@@ -516,6 +541,7 @@ fn render_deleted_drafts_tab(
                 .w_full()
                 .h_full()
                 .min_w(gpui_kit::px(0.0))
+                .overflow_hidden()
                 .gap_1p5()
                 .p_3()
                 .rounded_lg()

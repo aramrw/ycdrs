@@ -25,8 +25,8 @@ use crate::toast::push_toast;
 use crate::ui_config::SharedUiSettings;
 
 use sections::{
-    render_backup_section, render_header, render_language_section, render_profiles_section,
-    render_storage_section, render_toggle_card,
+    render_backup_section, render_header, render_hover_popups_section, render_language_section,
+    render_profiles_section, render_storage_section, render_toggle_card,
 };
 
 fn default_export_dir() -> PathBuf {
@@ -292,6 +292,7 @@ impl Render for SettingsView {
             .pr_3()
             .child(render_profiles_section(self, cx))
             .child(render_language_section(self, cx))
+            .child(render_hover_popups_section(self, cx))
             .child(render_toggle_card(
                 "toggle-queue-default",
                 "Save notes to Drafts by default",

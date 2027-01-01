@@ -16,10 +16,12 @@ pub mod drafts;
 pub mod extension;
 pub mod extensions_view;
 pub mod glossary;
+pub mod hover_popup;
 pub mod hover_text;
 pub mod html;
 pub mod lookup_view;
 pub mod popup_view;
+pub mod scan_text;
 pub mod search_view;
 pub mod service;
 pub mod settings_backup;
@@ -50,12 +52,17 @@ pub use extension::{
     install_extension_from_path, load_external_manifests, save_external_manifest,
 };
 pub use extensions_view::{ExtensionsView, ExtensionsViewEvent, SharedExtensionsManager};
+pub use hover_popup::{
+    HoverPopupOverlay, HoverScanConfig, HoverScanTracker, ScanAction, compute_in_window_popup_rect,
+    lookup_hover_hit,
+};
 pub use hover_text::{HoverText, char_range_at};
 pub use lookup_view::{LookupResultsEvent, LookupResultsView, MineMode};
 pub use popup_view::{
     DictionaryPopupView, MineEntryInterceptor, PopupCallbacks, PopupController,
     popup_bounds_for_anchor, popup_bounds_for_anchor_below,
 };
+pub use scan_text::{ActiveScanHighlight, OnScanHover, ScanHoverHit, ScanText};
 pub use search_view::{SearchView, SearchViewEvent};
 pub use service::{
     LookupOutcome, SharedYomichan, lookup_at_byte_offset, lookup_text, slice_from_byte_offset,
@@ -68,4 +75,7 @@ pub use settings_backup::{
 pub use settings_view::{SettingsView, SettingsViewEvent};
 pub use shell::AppShell;
 pub use ui_actions::{SharedUiActionRegistry, format_definition_hint, resolve_icon_name};
-pub use ui_config::{DictGroup, SharedUiSettings, UiSettings, default_ui_settings_path};
+pub use ui_config::{
+    DictGroup, HoverPopupMode, HoverScanTrigger, ResolvedPopupSurface, SharedUiSettings,
+    UiSettings, default_ui_settings_path,
+};
