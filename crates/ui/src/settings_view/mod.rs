@@ -6,7 +6,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
     PathPromptOptions, Render, Styled, Window,
     component::{
-        ActiveTheme,
+        ActiveTheme, h_flex,
         input::InputState,
         notification::Notification,
         scroll::ScrollableElement,
@@ -290,19 +290,53 @@ impl Render for SettingsView {
             .w_full()
             .gap_3()
             .pr_3()
-            .child(render_profiles_section(self, cx))
-            .child(render_language_section(self, cx))
-            .child(render_hover_popups_section(self, cx))
-            .child(render_toggle_card(
-                "toggle-queue-default",
-                "Save notes to Drafts by default",
-                "Keep added cards inside yomichan_rs until you push them from the Anki tab.",
-                "Save notes to Drafts by default",
-                queue_default,
-                |this, next| this.ui_settings.set_queue_notes_by_default(next),
-                cx,
-            ))
-            .child(render_backup_section(cx))
+            .pb_4()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_stretch()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(render_profiles_section(self, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(render_language_section(self, cx)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_stretch()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(render_hover_popups_section(self, cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap_3()
+                            .child(render_toggle_card(
+                                "toggle-queue-default",
+                                "Save notes to Drafts by default",
+                                "Keep added cards inside ycdrs until you push them from the Anki tab.",
+                                "Save notes to Drafts by default",
+                                queue_default,
+                                |this, next| this.ui_settings.set_queue_notes_by_default(next),
+                                cx,
+                            ))
+                            .child(render_backup_section(cx)),
+                    ),
+            )
             .child(render_storage_section(self, cx));
 
         v_flex()

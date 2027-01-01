@@ -1,4 +1,5 @@
 mod header;
+mod home;
 mod mining;
 mod segments;
 
@@ -28,6 +29,7 @@ use crate::FastHashSet;
 
 use crate::anki_cache::{SharedAnkiTermCache, SharedSessionMinedTerms};
 use crate::drafts::PendingNotesDb;
+use crate::history::SharedRecentLookups;
 use crate::hover_popup::{
     HoverPopupOverlay, HoverScanConfig, HoverScanTracker, ScanAction, lookup_hover_hit,
 };
@@ -39,6 +41,7 @@ use crate::toast::push_toast;
 use crate::ui_config::{ResolvedPopupSurface, SharedUiSettings};
 
 use header::render_header;
+use home::render_home_dashboard;
 use segments::render_segments_bar;
 
 /// Events emitted by [`SearchView`] to the host shell.
@@ -71,6 +74,7 @@ pub struct SearchView {
     floating_tracker: HoverScanTracker,
     floating_scan_gen: u64,
     floating_scan_task: Option<Task<()>>,
+    pub(super) clipboard_preview: Option<(String, i64)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -119,7 +123,7 @@ impl SearchView {
                 })
         });
 
-        let input_sub = cx.subscribe_in(&input_state, window, |this, _, ev, _window, cx| {
+        let input_sub = cx.subscribe_in(&input_state, window, |this, _, ev, window, cx| {
             match ev {
                 InputEvent::Change => {
                     let query = this.input_state.read(cx).value().to_string();
@@ -127,6 +131,12 @@ impl SearchView {
                 }
                 InputEvent::PressEnter { shift: false, .. } => {
                     let query = this.input_state.read(cx).value().to_string();
+                    if query.trim().is_empty() {
+                        if let Some((clip, _)) = this.clipboard_preview.clone() {
+                            this.search_immediately(clip, window, cx);
+                            return;
+                        }
+                    }
                     this.queue_search(query, true, cx);
                 }
                 _ => {}
@@ -175,6 +185,7 @@ impl SearchView {
             floating_tracker: HoverScanTracker::new(),
             floating_scan_gen: 0,
             floating_scan_task: None,
+            clipboard_preview: None,
             _subscriptions: vec![input_sub, results_sub],
         };
         view.sync_metadata(cx);
@@ -507,7 +518,53 @@ impl SearchView {
         }
     }
 
-    fn switch_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Focuses the search input field (`⌘K`).
+    pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input_state
+            .update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// Cycles to the next configured profile and syncs all views.
+    pub fn cycle_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile_names.len() <= 1 {
+            return;
+        }
+        let next_idx = self
+            .profile_names
+            .iter()
+            .position(|n| n == &self.active_profile)
+            .map(|i| (i + 1) % self.profile_names.len())
+            .unwrap_or(0);
+        let next_name = self.profile_names[next_idx].clone();
+        self.switch_profile(&next_name, window, cx);
+    }
+
+    fn sync_clipboard(&mut self, cx: &gpui_kit::App) {
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.clipboard_preview = None;
+            return;
+        };
+        let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let len = normalized.chars().count();
+        if len == 0 || len > 160 {
+            self.clipboard_preview = None;
+            return;
+        }
+        if self
+            .clipboard_preview
+            .as_ref()
+            .is_some_and(|(cur, _)| cur == &normalized)
+        {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.clipboard_preview = Some((normalized, now));
+    }
+
+    pub(crate) fn switch_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_hover_popups(cx);
         {
             let guard = self.ycd.0.read();
@@ -632,6 +689,11 @@ impl SearchView {
                         if this.active_segment_idx == Some(0) {
                             focused.parsed_doms = outcome.parsed_doms;
                         }
+                        if !focused.entries.is_empty() {
+                            if let Some(hist) = cx.try_global::<SharedRecentLookups>() {
+                                hist.record_outcome(&this.active_profile, &focused);
+                            }
+                        }
                         this.check_anki_existence_for_outcome(&focused, cx);
                         this.results_view.update(cx, |v, cx| {
                             v.set_root_result(focused, Some(query), cx);
@@ -721,8 +783,11 @@ impl SearchView {
 impl Render for SearchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
+        let has_query = !self.input_state.read(cx).value().trim().is_empty();
+        if !has_query {
+            self.sync_clipboard(cx);
+        }
         let header = render_header(self, cx);
-        let has_query = !self.input_state.read(cx).value().is_empty();
         let mut search_bar = h_flex()
             .w_full()
             .items_start()
@@ -786,8 +851,20 @@ impl Render for SearchView {
                     });
                 }
             }))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
+                if ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.control
+                    && key.eq_ignore_ascii_case("h")
+                {
+                    if let Some(hist) = cx.try_global::<SharedRecentLookups>() {
+                        hist.clear_profile(&this.active_profile);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if ev.keystroke.modifiers.alt
                     && !ev.keystroke.modifiers.platform
                     && !ev.keystroke.modifiers.control
@@ -820,6 +897,13 @@ impl Render for SearchView {
                         this.results_view
                             .update(cx, |v, cx| v.set_scan_highlight(None, cx));
                         cx.stop_propagation();
+                        return;
+                    }
+                    if !this.input_state.read(cx).value().is_empty() {
+                        this.input_state
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        this.queue_search(String::new(), true, cx);
+                        cx.stop_propagation();
                     }
                 }
             }))
@@ -847,14 +931,19 @@ impl Render for SearchView {
             root = root.child(render_segments_bar(self, cx));
         }
 
-        root.child(
+        let main_content = if !has_query && self.segments.is_empty() {
+            render_home_dashboard(self, cx)
+        } else {
             v_flex()
                 .w_full()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_hidden()
-                .child(self.results_view.clone()),
-        )
-        .child(self.hover_overlay.clone())
+                .child(self.results_view.clone())
+                .into_any_element()
+        };
+
+        root.child(main_content)
+            .child(self.hover_overlay.clone())
     }
 }

@@ -1,11 +1,12 @@
 mod sidebar;
+mod status_bar;
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyView, App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window,
+    AnyView, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement, Render, Styled, Subscription, Window,
     component::{ActiveTheme, h_flex, v_flex},
     div, px,
 };
@@ -19,6 +20,7 @@ use crate::dictionaries_view::{DictionariesView, DictionariesViewEvent};
 use crate::drafts::PendingNotesDb;
 use crate::extension::{HostContext, YomichanPageExtension};
 use crate::extensions_view::{ExtensionsView, ExtensionsViewEvent, SharedExtensionsManager};
+use crate::history::{SharedRecentLookups, default_recent_lookups_path};
 use crate::popup_view::{PopupCallbacks, PopupController};
 use crate::search_view::{SearchView, SearchViewEvent};
 use crate::service::SharedYomichan;
@@ -27,6 +29,16 @@ use crate::ui_actions::SharedUiActionRegistry;
 use crate::ui_config::SharedUiSettings;
 
 use sidebar::render_sidebar;
+use status_bar::render_status_bar;
+
+/// Shared lighter accent-gray structural divider color used across the workbench frame.
+pub(crate) fn chrome_divider(cx: &App) -> gpui_kit::Hsla {
+    if cx.theme().mode.is_dark() {
+        gpui_kit::rgba(0x3a3e46ff).into()
+    } else {
+        cx.theme().border
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActivePage {
@@ -44,17 +56,23 @@ struct RegisteredExtension {
     view: AnyView,
 }
 
-/// Core 4-page desktop shell (`Search`, `Dictionaries`, `Anki`, `Settings`) with a
-/// sidebar slot for pluggable [`YomichanPageExtension`] modules.
+/// Core 5-page desktop shell (`Search`, `Dictionaries`, `Anki`, `Extensions`, `Settings`)
+/// with a slim icon-only activity rail, full-width bottom status bar, and pluggable
+/// [`YomichanPageExtension`] modules.
 pub struct AppShell {
     ycd: SharedYomichan,
     drafts_db: PendingNotesDb,
     ipc_addr: String,
     active_page: ActivePage,
+    pub(super) sidebar_visible: bool,
     anki_connected: Option<bool>,
     pub(super) cached_dict_count: usize,
+    pub(super) cached_enabled_dict_count: usize,
     pub(super) cached_draft_count: usize,
     pub(super) cached_ext_running_count: usize,
+    pub(super) cached_active_profile: String,
+    pub(super) cached_profile_names: Vec<String>,
+    pub(super) cached_language: String,
     ext_mgr: SharedExtensionsManager,
     search_view: Entity<SearchView>,
     dictionaries_view: Entity<DictionariesView>,
@@ -87,6 +105,9 @@ impl AppShell {
         }
         if cx.try_global::<SharedSessionMinedTerms>().is_none() {
             cx.set_global(SharedSessionMinedTerms::new());
+        }
+        if cx.try_global::<SharedRecentLookups>().is_none() {
+            cx.set_global(SharedRecentLookups::open(default_recent_lookups_path()));
         }
         let ext_mgr = cx
             .try_global::<SharedExtensionsManager>()
@@ -205,10 +226,15 @@ impl AppShell {
             drafts_db,
             ipc_addr,
             active_page: ActivePage::Search,
+            sidebar_visible: true,
             anki_connected: None,
             cached_dict_count: 0,
+            cached_enabled_dict_count: 0,
             cached_draft_count: 0,
             cached_ext_running_count: 0,
+            cached_active_profile: "Default".to_string(),
+            cached_profile_names: Vec::new(),
+            cached_language: "ja".to_string(),
             ext_mgr,
             search_view,
             dictionaries_view,
@@ -226,8 +252,47 @@ impl AppShell {
     fn refresh_sidebar_counts(&mut self) {
         let active_profile = self.ycd.active_profile_name();
         self.cached_draft_count = self.drafts_db.count_for_profile(&active_profile);
-        self.cached_dict_count = self.ycd.0.read().dictionary_count().unwrap_or(0);
+        let guard = self.ycd.0.read();
+        let total = guard.dictionary_count().unwrap_or(0);
+        let (language, enabled, profile_names) = {
+            let opts_ptr = guard.options();
+            let opts = opts_ptr.read();
+            let names: Vec<String> = opts.profiles.keys().cloned().collect();
+            if let Some((_, pf_ptr)) = opts.profiles.get_index(opts.current_profile) {
+                let pf = pf_ptr.read();
+                let lang = pf.options().general.language.clone();
+                let en = pf.dictionaries().values().filter(|d| d.enabled).count();
+                (lang, en.min(total), names)
+            } else {
+                ("ja".to_string(), 0, names)
+            }
+        };
+        self.cached_dict_count = total;
+        self.cached_enabled_dict_count = enabled;
+        self.cached_active_profile = active_profile;
+        self.cached_profile_names = profile_names;
+        self.cached_language = language;
         self.cached_ext_running_count = self.ext_mgr.running_count();
+    }
+
+    /// Switches directly to the named profile and syncs all views.
+    pub fn switch_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_view.update(cx, |v, cx| {
+            v.switch_profile(name, window, cx);
+        });
+    }
+
+    /// Toggles visibility of the left icon-only activity rail (`⌘B`).
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        cx.notify();
+    }
+
+    /// Cycles to the next configured profile and syncs all views.
+    pub fn cycle_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_view.update(cx, |v, cx| {
+            v.cycle_profile(window, cx);
+        });
     }
 
     /// Returns the currently selected dictionary entry in the Search view, if any.
@@ -392,7 +457,8 @@ impl AppShell {
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
-        let sidebar = render_sidebar(self, cx);
+        let sidebar = self.sidebar_visible.then(|| render_sidebar(self, cx));
+        let status = render_status_bar(self, cx);
 
         let page_view: gpui_kit::AnyElement = match &self.active_page {
             ActivePage::Search => self.search_view.clone().into_any_element(),
@@ -409,7 +475,11 @@ impl Render for AppShell {
             }
         };
 
-        h_flex().size_full().bg(bg).child(sidebar).child(
+        let mut body = h_flex().w_full().flex_1().min_h(px(0.0)).overflow_hidden();
+        if let Some(rail) = sidebar {
+            body = body.child(rail);
+        }
+        body = body.child(
             v_flex()
                 .flex_1()
                 .h_full()
@@ -417,6 +487,53 @@ impl Render for AppShell {
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .child(page_view),
-        )
+        );
+
+        v_flex()
+            .id("app-shell-root")
+            .size_full()
+            .bg(bg)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let mods = ev.keystroke.modifiers;
+                if !(mods.platform && !mods.alt && !mods.control) {
+                    return;
+                }
+                let key = ev.keystroke.key.as_str();
+                match key {
+                    "1" => {
+                        this.select_page(ActivePage::Search, cx);
+                        cx.stop_propagation();
+                    }
+                    "2" => {
+                        this.select_page(ActivePage::Dictionaries, cx);
+                        cx.stop_propagation();
+                    }
+                    "3" => {
+                        this.select_page(ActivePage::Anki, cx);
+                        cx.stop_propagation();
+                    }
+                    "4" => {
+                        this.select_page(ActivePage::Extensions, cx);
+                        cx.stop_propagation();
+                    }
+                    "5" => {
+                        this.select_page(ActivePage::Settings, cx);
+                        cx.stop_propagation();
+                    }
+                    k if k.eq_ignore_ascii_case("b") => {
+                        this.toggle_sidebar(cx);
+                        cx.stop_propagation();
+                    }
+                    k if k.eq_ignore_ascii_case("k") => {
+                        this.select_page(ActivePage::Search, cx);
+                        this.search_view
+                            .update(cx, |v, cx| v.focus_input(window, cx));
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(body)
+            .child(status)
     }
 }

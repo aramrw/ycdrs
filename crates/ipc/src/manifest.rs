@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -79,6 +81,94 @@ impl ExternalExtensionManifest {
     }
 }
 
+fn normalize_manifest_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+fn parse_semver_tuple(version: Option<&str>) -> (u64, u64, u64) {
+    let Some(raw) = version else {
+        return (0, 0, 0);
+    };
+    let clean = raw
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts = clean.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn canonical_command_str(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    path.canonicalize()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| Some(trimmed.to_string()))
+}
+
+fn manifest_rank(path: &Path, manifest: &ExternalExtensionManifest) -> ((u64, u64, u64), bool, bool, SystemTime) {
+    let ver = parse_semver_tuple(manifest.version.as_deref());
+    let cmd_exists = Path::new(&manifest.command).is_file();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let prefers_ycdrs = stem.starts_with("ycdrs-");
+    let mtime = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    (ver, cmd_exists, prefers_ycdrs, mtime)
+}
+
+/// Removes any *other* `*.toml` manifest in `extensions_dir` sharing the same normalized
+/// `name` or canonical `command` path as `manifest`, preventing duplicate entries after
+/// renames/upgrades (e.g. `yomichan-mpv.toml` -> `ycdrs-mpv.toml`).
+fn dedup_existing_manifests_for_install(
+    extensions_dir: &Path,
+    dest: &Path,
+    manifest: &ExternalExtensionManifest,
+) {
+    let Ok(entries) = fs::read_dir(extensions_dir) else {
+        return;
+    };
+    let target_name = normalize_manifest_name(&manifest.name);
+    let target_cmd = canonical_command_str(&manifest.command);
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == dest || path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(existing) = toml::from_str::<ExternalExtensionManifest>(&raw) else {
+            continue;
+        };
+        let same_name = !target_name.is_empty() && normalize_manifest_name(&existing.name) == target_name;
+        let same_cmd = target_cmd
+            .as_deref()
+            .is_some_and(|cmd| canonical_command_str(&existing.command).as_deref() == Some(cmd));
+        if same_name || same_cmd {
+            tracing::info!(
+                "Replacing superseded extension manifest {} with {}",
+                path.display(),
+                dest.display()
+            );
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Persists `manifest` as pretty-printed TOML at `path`.
 pub fn save_external_manifest(
     path: &Path,
@@ -97,8 +187,8 @@ pub fn save_external_manifest(
 /// Convenience helper for extension binaries implementing `--install-extension`.
 ///
 /// If `manifest.command` is empty, it is populated with the canonical path to
-/// `std::env::current_exe()`. The manifest is written to
-/// `<default_extensions_dir()>/<slug>.toml`.
+/// `std::env::current_exe()`. Any older manifest in [`default_extensions_dir`] with the
+/// same name or binary path is replaced so duplicates cannot accumulate.
 pub fn install_current_exe_manifest(
     slug: &str,
     mut manifest: ExternalExtensionManifest,
@@ -113,7 +203,10 @@ pub fn install_current_exe_manifest(
     } else {
         format!("{slug}.toml")
     };
-    let dest = default_extensions_dir().join(file_name);
+    let dir = default_extensions_dir();
+    fs::create_dir_all(&dir)?;
+    let dest = dir.join(file_name);
+    dedup_existing_manifests_for_install(&dir, &dest, &manifest);
     save_external_manifest(&dest, &manifest)?;
     Ok(dest)
 }
@@ -147,7 +240,8 @@ fn resolve_relative_command(manifest: &mut ExternalExtensionManifest, base_dir: 
 }
 
 /// Installs an external extension from a `.toml` manifest, a directory containing `extension.toml`,
-/// or a standalone executable file, writing the normalized manifest into `extensions_dir`.
+/// or a standalone executable file, writing the normalized manifest into `extensions_dir` and
+/// replacing any existing manifest with the same extension name or binary path.
 pub fn install_extension_from_path(
     src: &Path,
     extensions_dir: &Path,
@@ -169,6 +263,7 @@ pub fn install_extension_from_path(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| sanitize_slug(&manifest.name));
         let dest = extensions_dir.join(format!("{dir_slug}.toml"));
+        dedup_existing_manifests_for_install(extensions_dir, &dest, &manifest);
         save_external_manifest(&dest, &manifest)?;
         return Ok((dest, manifest));
     }
@@ -184,6 +279,7 @@ pub fn install_extension_from_path(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{}.toml", sanitize_slug(&manifest.name)));
         let dest = extensions_dir.join(file_name);
+        dedup_existing_manifests_for_install(extensions_dir, &dest, &manifest);
         save_external_manifest(&dest, &manifest)?;
         return Ok((dest, manifest));
     }
@@ -212,31 +308,59 @@ pub fn install_extension_from_path(
         actions: Vec::new(),
     };
     let dest = extensions_dir.join(format!("{slug}.toml"));
+    dedup_existing_manifests_for_install(extensions_dir, &dest, &manifest);
     save_external_manifest(&dest, &manifest)?;
     Ok((dest, manifest))
 }
 
-/// Loads all valid `*.toml` external extension manifests from `dir`.
+/// Loads all valid `*.toml` external extension manifests from `dir`, deduplicating any
+/// manifests that share the same normalized `name` by preferring:
+/// 1. Higher semver `version`
+/// 2. Existing binary on disk
+/// 3. `ycdrs-*` filename stem over legacy filenames
+/// 4. Newer file modification time
 pub fn load_external_manifests(dir: &Path) -> Vec<(PathBuf, ExternalExtensionManifest)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
 
-    let mut manifests = Vec::new();
+    let mut winners: HashMap<String, (PathBuf, ExternalExtensionManifest)> = HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("toml") {
             continue;
         }
-        match fs::read_to_string(&path)
+        let Some(manifest) = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| toml::from_str::<ExternalExtensionManifest>(&raw).ok())
-        {
-            Some(manifest) => manifests.push((path, manifest)),
-            None => tracing::warn!("Skipping invalid extension manifest: {}", path.display()),
+        else {
+            tracing::warn!("Skipping invalid extension manifest: {}", path.display());
+            continue;
+        };
+        let key = normalize_manifest_name(&manifest.name);
+        if let Some((existing_path, existing_manifest)) = winners.get(&key) {
+            let new_rank = manifest_rank(&path, &manifest);
+            let old_rank = manifest_rank(existing_path, existing_manifest);
+            if new_rank > old_rank {
+                tracing::warn!(
+                    "Ignoring duplicate extension manifest {} in favor of {}",
+                    existing_path.display(),
+                    path.display()
+                );
+                winners.insert(key, (path, manifest));
+            } else {
+                tracing::warn!(
+                    "Ignoring duplicate extension manifest {} in favor of {}",
+                    path.display(),
+                    existing_path.display()
+                );
+            }
+        } else {
+            winners.insert(key, (path, manifest));
         }
     }
 
+    let mut manifests: Vec<_> = winners.into_values().collect();
     manifests.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     manifests
 }
@@ -389,5 +513,130 @@ enabled = true
         assert!(m_bin.enabled);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_replaces_existing_manifest_with_same_name() {
+        let root = unique_temp_dir("dedup_install");
+        let ext_dir = root.join("exts");
+        fs::create_dir_all(&ext_dir).expect("create ext_dir");
+
+        let legacy = ext_dir.join("yomichan-mpv.toml");
+        save_external_manifest(
+            &legacy,
+            &ExternalExtensionManifest {
+                name: "mpv Subtitle Overlay".to_string(),
+                description: None,
+                version: Some("0.1.0".to_string()),
+                command: "/old/yomichan-mpv".to_string(),
+                args: Vec::new(),
+                mode: ExtensionMode::OnDemand,
+                enabled: true,
+                auto_start: false,
+                launch_label: None,
+                actions: Vec::new(),
+            },
+        )
+        .expect("save legacy");
+
+        let new_src = root.join("ycdrs-mpv.toml");
+        fs::write(
+            &new_src,
+            "name = \"mpv Subtitle Overlay\"\nversion = \"0.2.0\"\ncommand = \"/new/ycdrs-mpv\"\n",
+        )
+        .expect("write new toml");
+
+        let (dest, _) = install_extension_from_path(&new_src, &ext_dir).expect("install new");
+        assert_eq!(dest, ext_dir.join("ycdrs-mpv.toml"));
+        assert!(!legacy.exists(), "legacy duplicate should have been removed");
+        let loaded = load_external_manifests(&ext_dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1.command, "/new/ycdrs-mpv");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_deduplicates_by_version_then_ycdrs_prefix() {
+        let dir = unique_temp_dir("dedup_load");
+
+        // Equal versions -> prefer ycdrs-* over yomichan-*
+        let old_mpv = dir.join("yomichan-mpv.toml");
+        let new_mpv = dir.join("ycdrs-mpv.toml");
+        save_external_manifest(
+            &old_mpv,
+            &ExternalExtensionManifest {
+                name: "mpv Subtitle Overlay".to_string(),
+                description: None,
+                version: Some("0.1.0".to_string()),
+                command: "/missing/yomichan-mpv".to_string(),
+                args: Vec::new(),
+                mode: ExtensionMode::OnDemand,
+                enabled: true,
+                auto_start: false,
+                launch_label: None,
+                actions: Vec::new(),
+            },
+        )
+        .unwrap();
+        save_external_manifest(
+            &new_mpv,
+            &ExternalExtensionManifest {
+                name: "mpv Subtitle Overlay".to_string(),
+                description: None,
+                version: Some("0.1.0".to_string()),
+                command: "/missing/ycdrs-mpv".to_string(),
+                args: Vec::new(),
+                mode: ExtensionMode::OnDemand,
+                enabled: true,
+                auto_start: false,
+                launch_label: None,
+                actions: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        // Higher version wins regardless of filename
+        let older_ollama = dir.join("ycdrs-ollama.toml");
+        let newer_ollama = dir.join("custom-ollama.toml");
+        save_external_manifest(
+            &older_ollama,
+            &ExternalExtensionManifest {
+                name: "Ollama Gloss & Translate".to_string(),
+                description: None,
+                version: Some("0.1.0".to_string()),
+                command: "/missing/old".to_string(),
+                args: Vec::new(),
+                mode: ExtensionMode::Background,
+                enabled: true,
+                auto_start: true,
+                launch_label: None,
+                actions: Vec::new(),
+            },
+        )
+        .unwrap();
+        save_external_manifest(
+            &newer_ollama,
+            &ExternalExtensionManifest {
+                name: "Ollama Gloss & Translate".to_string(),
+                description: None,
+                version: Some("0.2.0".to_string()),
+                command: "/missing/new".to_string(),
+                args: Vec::new(),
+                mode: ExtensionMode::Background,
+                enabled: true,
+                auto_start: true,
+                launch_label: None,
+                actions: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let loaded = load_external_manifests(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].0, newer_ollama);
+        assert_eq!(loaded[1].0, new_mpv);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

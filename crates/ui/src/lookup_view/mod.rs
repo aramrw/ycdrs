@@ -683,7 +683,7 @@ impl Render for LookupResultsView {
 
         let header = self.render_header(&current.outcome, cx);
 
-        let mut list = v_flex().w_full().gap_2().pr_3();
+        let mut list = v_flex().w_full().gap_2();
         if current.cards.is_empty() {
             list = list.child(
                 div()

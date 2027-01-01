@@ -132,6 +132,16 @@ impl SharedSessionMinedTerms {
             .unwrap_or_else(|| Arc::clone(&EMPTY_SESSION_MAP))
     }
 
+    /// Returns the total number of mining actions recorded for `profile` this session.
+    pub fn total_mined_for_profile(&self, profile: &str) -> usize {
+        let profile = normalize_profile(profile);
+        let current = self.state.load();
+        current
+            .get(&profile)
+            .map(|map| map.values().map(|act| act.total_count() as usize).sum())
+            .unwrap_or(0)
+    }
+
     /// Finds the strongest session activity matching any headword of `entry`.
     pub fn lookup_entry_activity(
         entry: &TermDictionaryEntry,

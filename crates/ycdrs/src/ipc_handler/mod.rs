@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use tokio::sync::mpsc as async_mpsc;
 use ycdrs_ui::{
-    LookupOutcome, PendingNotesDb, SharedLastMinedTarget, SharedSessionMinedTerms,
-    SharedUiActionRegistry, SharedUiSettings, SharedYomichan, lookup_at_byte_offset, lookup_text,
+    LookupOutcome, PendingNotesDb, SharedLastMinedTarget, SharedRecentLookups,
+    SharedSessionMinedTerms, SharedUiActionRegistry, SharedUiSettings, SharedYomichan,
+    lookup_at_byte_offset, lookup_text,
 };
 use ycdrs_ipc::{IpcRequest, IpcResponse, PopupAnchor, SelectedEntrySnapshot};
 
@@ -53,6 +54,7 @@ pub(crate) struct IpcContext {
     pub ui_settings: SharedUiSettings,
     pub last_mined: SharedLastMinedTarget,
     pub session_mined: SharedSessionMinedTerms,
+    pub recent_lookups: SharedRecentLookups,
     pub ui_actions: SharedUiActionRegistry,
     pub ui_tx: async_mpsc::UnboundedSender<HostUiEvent>,
     pub popup_active: Arc<AtomicBool>,
@@ -108,6 +110,10 @@ impl IpcContext {
                     resolve_offset_lookup(&self.ycd, &text, byte_offset);
 
                 if !search_query.is_empty() {
+                    if !outcome.entries.is_empty() {
+                        let profile = self.ycd.active_profile_name();
+                        self.recent_lookups.record_outcome(&profile, &outcome);
+                    }
                     let _ = self.ui_tx.send(HostUiEvent::HoverPopupOrSearch {
                         query: search_query,
                         outcome,
@@ -152,6 +158,10 @@ impl IpcContext {
                         },
                     };
 
+                if !outcome.entries.is_empty() {
+                    let profile = self.ycd.active_profile_name();
+                    self.recent_lookups.record_outcome(&profile, &outcome);
+                }
                 let _ = self.ui_tx.send(HostUiEvent::ShowPopup {
                     outcome,
                     sentence: effective_sentence,

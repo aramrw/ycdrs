@@ -12,6 +12,7 @@ pub type FastHashSet<T> = rapidhash::RapidHashSet<T>;
 pub mod anki_cache;
 pub mod dom;
 pub mod drafts;
+pub mod history;
 pub mod service;
 pub mod settings_backup;
 pub mod ui_config;
@@ -30,6 +31,10 @@ pub use drafts::{
     SharedLastMinedTarget, StoredMedia, default_data_dir, default_db_path, default_drafts_path,
     default_extensions_dir, entry_from_serialized_json, format_relative_time, payload_from_entry,
     synthetic_entry_from_draft, synthetic_entry_from_term_reading,
+};
+pub use history::{
+    MAX_RECENT_PER_PROFILE, ProfileStatsSnapshot, RecentLookupItem, SharedRecentLookups,
+    default_recent_lookups_path,
 };
 pub use service::{
     LookupOutcome, SharedYomichan, lookup_at_byte_offset, lookup_text, parse_outcome_doms,

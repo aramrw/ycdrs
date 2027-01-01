@@ -5,7 +5,7 @@
 
 pub use ycdrs_core::{FastHashMap, FastHashSet};
 
-pub use ycdrs_core::{anki_cache, drafts, service, settings_backup, ui_config};
+pub use ycdrs_core::{anki_cache, drafts, history, service, settings_backup, ui_config};
 pub use ycdrs_ext_ui::{anki_term_search, hover_text, scan_text};
 
 pub mod anki_view;
@@ -50,11 +50,12 @@ pub use ui_actions::{SharedUiActionRegistry, format_definition_hint, resolve_ico
 pub use ycdrs_core::{
     AnkiCacheScope, DEFAULT_EXPORT_FILENAME, DictGroup, DraftMediaKind, DraftNote, DraftRevision,
     DraftRevisionReason, HoverPopupMode, HoverScanTrigger, LastMinedTarget, LookupOutcome,
-    PendingNotesDb, ResolvedPopupSurface, SETTINGS_BACKUP_SCHEMA_VERSION, SessionMineKind,
-    SessionTermActivity, SettingsBackup, SharedAnkiTermCache, SharedLastMinedTarget,
+    MAX_RECENT_PER_PROFILE, PendingNotesDb, ProfileStatsSnapshot, RecentLookupItem,
+    ResolvedPopupSurface, SETTINGS_BACKUP_SCHEMA_VERSION, SessionMineKind, SessionTermActivity,
+    SettingsBackup, SharedAnkiTermCache, SharedLastMinedTarget, SharedRecentLookups,
     SharedSessionMinedTerms, SharedUiSettings, SharedYomichan, StoredMedia, UiSettings,
-    active_anki_cache_scope, capture_settings_backup, default_anki_cache_path, default_data_dir,
-    default_db_path, default_drafts_path, default_extensions_dir, default_ui_settings_path,
+    active_anki_cache_scope, capture_settings_backup, default_anki_cache_path, default_data_dir, default_db_path, default_drafts_path,
+    default_extensions_dir, default_recent_lookups_path, default_ui_settings_path,
     export_settings_to_path, format_relative_time, import_settings_from_path, lookup_at_byte_offset,
     lookup_text, slice_from_byte_offset, snap_byte_offset_to_word_start,
 };

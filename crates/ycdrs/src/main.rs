@@ -17,9 +17,10 @@ use tokio::sync::mpsc as async_mpsc;
 use tracing_subscriber::EnvFilter;
 use ycdrs_ui::{
     PendingNotesDb, PopupCallbacks, PopupController, SharedAnkiTermCache, SharedExtensionsManager,
-    SharedLastMinedTarget, SharedSessionMinedTerms, SharedUiActionRegistry, SharedUiSettings,
-    SharedYomichan, default_anki_cache_path, default_db_path, default_drafts_path,
-    default_extensions_dir, default_ui_settings_path,
+    SharedLastMinedTarget, SharedRecentLookups, SharedSessionMinedTerms, SharedUiActionRegistry,
+    SharedUiSettings, SharedYomichan, default_anki_cache_path, default_db_path,
+    default_drafts_path, default_extensions_dir, default_recent_lookups_path,
+    default_ui_settings_path,
 };
 use ycdrs_ipc::{IpcServer, default_ipc_addr};
 
@@ -69,6 +70,7 @@ fn main() -> anyhow::Result<()> {
         SharedAnkiTermCache::in_memory().expect("in-memory anki cache")
     });
     let session_mined = SharedSessionMinedTerms::new();
+    let recent_lookups = SharedRecentLookups::open(default_recent_lookups_path());
     let ui_settings = SharedUiSettings::load_or_default(default_ui_settings_path());
     let last_mined = SharedLastMinedTarget::new();
     let ipc_addr = cli.ipc_addr.clone();
@@ -84,6 +86,7 @@ fn main() -> anyhow::Result<()> {
             ui_settings: ui_settings.clone(),
             last_mined: last_mined.clone(),
             session_mined: session_mined.clone(),
+            recent_lookups: recent_lookups.clone(),
             ui_actions: ui_actions.clone(),
             ui_tx: ui_tx.clone(),
             popup_active: popup.active_flag(),
@@ -124,6 +127,7 @@ fn main() -> anyhow::Result<()> {
 
     let anki_cache_app = anki_cache.clone();
     let session_mined_app = session_mined.clone();
+    let recent_lookups_app = recent_lookups.clone();
     let ui_actions_app = ui_actions.clone();
     app.run(move |cx| {
         app_icon::set_macos_dock_icon();
@@ -134,6 +138,7 @@ fn main() -> anyhow::Result<()> {
         cx.set_global(drafts.clone());
         cx.set_global(anki_cache_app.clone());
         cx.set_global(session_mined_app.clone());
+        cx.set_global(recent_lookups_app.clone());
         cx.set_global(ui_settings.clone());
         cx.set_global(last_mined.clone());
         cx.set_global(ext_mgr_app.clone());

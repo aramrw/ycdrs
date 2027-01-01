@@ -664,7 +664,6 @@ impl Render for EntryCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
         let secondary = cx.theme().secondary;
         let success = cx.theme().success;
 
@@ -1221,11 +1220,6 @@ impl Render for EntryCardView {
         }
 
         let primary = cx.theme().primary;
-        let card_border = if self.selected {
-            primary.mix_oklab(border, 0.45)
-        } else {
-            border
-        };
         let parent_for_select = self.parent.clone();
         let select_idx = self.entry_idx;
 
@@ -1235,9 +1229,7 @@ impl Render for EntryCardView {
             .w_full()
             .gap_1p5()
             .p_2p5()
-            .rounded_lg()
-            .border_1()
-            .border_color(card_border)
+            .rounded_none()
             .bg(secondary)
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 let _ = parent_for_select.update(cx, |v, cx| {
@@ -1250,10 +1242,10 @@ impl Render for EntryCardView {
                 div()
                     .absolute()
                     .left_0()
-                    .top_1p5()
-                    .bottom_1p5()
+                    .top_0()
+                    .bottom_0()
                     .w(px(3.0))
-                    .rounded_full()
+                    .rounded_none()
                     .bg(primary),
             );
         }

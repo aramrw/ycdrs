@@ -1,168 +1,259 @@
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
+    Anchor, AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled,
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants as _},
-        h_flex,
-        tag::Tag,
-        v_flex,
+        menu::{DropdownMenu as _, PopupMenuItem},
     },
     div, px,
 };
 
-use super::{ActivePage, AppShell};
+use super::{ActivePage, AppShell, chrome_divider};
 
-fn nav_button(
-    id: &'static str,
+fn rail_icon_button(
+    id: impl Into<SharedString>,
     icon: IconName,
-    label: String,
-    target: ActivePage,
-    active: &ActivePage,
+    tooltip: String,
+    is_active: bool,
+    dot_color: Option<gpui_kit::Hsla>,
+    on_click: impl Fn(&mut AppShell, &mut gpui_kit::Window, &mut Context<AppShell>) + 'static,
     cx: &mut Context<AppShell>,
-) -> impl IntoElement {
-    let is_active = *active == target;
-    let mut btn = Button::new(id)
-        .w_full()
-        .justify_start()
-        .small()
-        .icon(Icon::new(icon))
-        .label(label);
-    btn = if is_active { btn.primary() } else { btn.ghost() };
-    btn.on_click(cx.listener(move |this, _, _, cx| {
-        this.select_page(target.clone(), cx);
-    }))
-}
-
-/// Renders the left navigation sidebar of [`AppShell`], including core pages and registered extensions.
-pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+) -> AnyElement {
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
-    let border = cx.theme().border;
+    let surface = cx.theme().muted;
+    let accent = cx.theme().primary;
+    let border = chrome_divider(cx);
+    let id = id.into();
+
+    let mut btn = div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(36.0))
+        .h(px(36.0))
+        .rounded_md()
+        .cursor_pointer()
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on_click(this, window, cx);
+        }));
+
+    if is_active {
+        btn = btn
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .child(Icon::new(icon).text_color(fg))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-6.0))
+                    .top(px(8.0))
+                    .bottom(px(8.0))
+                    .w(px(2.5))
+                    .rounded_full()
+                    .bg(accent),
+            );
+    } else {
+        btn = btn
+            .hover(|s| s.bg(surface).text_color(fg))
+            .child(Icon::new(icon).text_color(muted));
+    }
+
+    if let Some(color) = dot_color {
+        btn = btn.child(
+            div()
+                .absolute()
+                .top(px(5.0))
+                .right(px(5.0))
+                .size(px(7.0))
+                .rounded_full()
+                .bg(color)
+                .border_1()
+                .border_color(cx.theme().secondary),
+        );
+    }
+
+    btn.into_any_element()
+}
+
+fn render_profile_rail_picker(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let profile_names = shell.cached_profile_names.clone();
+    let active_profile = shell.cached_active_profile.clone();
+    let is_default = active_profile.eq_ignore_ascii_case("default");
+    let tip = format!(
+        "Profile: {} · {} (click to switch)",
+        active_profile,
+        shell.cached_language.to_uppercase()
+    );
+    let shell_entity = cx.entity().clone();
+    let border = chrome_divider(cx);
+    let surface = cx.theme().muted;
+    let fg = cx.theme().foreground;
+
+    let mut btn = Button::new("rail-profile-picker")
+        .ghost()
+        .w(px(36.0))
+        .h(px(36.0))
+        .p_0()
+        .rounded_md()
+        .tooltip(tip);
+
+    if is_default {
+        btn = btn.icon(Icon::new(IconName::User));
+    } else {
+        let initial = active_profile
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        btn = btn.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded_full()
+                .bg(surface)
+                .border_1()
+                .border_color(border)
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::BOLD)
+                .text_color(fg)
+                .child(initial),
+        );
+    }
+
+    btn.dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+        for name in &profile_names {
+            let is_current = *name == active_profile;
+            let target_name = name.clone();
+            let entity = shell_entity.clone();
+            menu = menu.item(
+                PopupMenuItem::new(name.clone())
+                    .checked(is_current)
+                    .on_click(move |_, window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.switch_profile(&target_name, window, cx);
+                        });
+                    }),
+            );
+        }
+        menu
+    })
+    .into_any_element()
+}
+
+/// Renders the slim icon-only activity rail on the left edge of [`AppShell`].
+pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let border = chrome_divider(cx);
     let secondary = cx.theme().secondary;
 
-    let draft_count = shell.cached_draft_count;
-    let dict_count = shell.cached_dict_count;
-
-    let mut anki_row = h_flex().w_full().items_center().gap_1p5().child(
-        div().flex_1().child(nav_button(
-            "nav-anki",
-            IconName::Inbox,
-            if draft_count > 0 {
-                format!("Anki ({draft_count})")
-            } else {
-                "Anki".to_string()
-            },
-            ActivePage::Anki,
-            &shell.active_page,
-            cx,
-        )),
-    );
-    if let Some(connected) = shell.anki_connected {
-        let dot_color = if connected {
+    let anki_dot = shell.anki_connected.map(|connected| {
+        if connected {
             cx.theme().success
         } else {
             cx.theme().danger
-        };
-        anki_row = anki_row.child(div().size(px(7.0)).rounded_full().bg(dot_color));
-    }
+        }
+    });
+    let ext_dot = (shell.cached_ext_running_count > 0).then(|| cx.theme().success);
 
-    let mut ext_row = h_flex().w_full().items_center().gap_1p5().child(
-        div().flex_1().child(nav_button(
-            "nav-extensions",
-            IconName::Layers,
-            "Extensions".to_string(),
-            ActivePage::Extensions,
-            &shell.active_page,
-            cx,
-        )),
+    let dicts_tip = format!(
+        "Dictionaries ({}/{}) (⌘2)",
+        shell.cached_enabled_dict_count, shell.cached_dict_count
     );
-    if shell.cached_ext_running_count > 0 {
-        ext_row = ext_row.child(div().size(px(7.0)).rounded_full().bg(cx.theme().success));
-    }
+    let anki_tip = if shell.cached_draft_count > 0 {
+        format!("Anki ({} drafts) (⌘3)", shell.cached_draft_count)
+    } else {
+        "Anki (⌘3)".to_string()
+    };
+    let ext_tip = if shell.cached_ext_running_count > 0 {
+        format!("Extensions ({} active) (⌘4)", shell.cached_ext_running_count)
+    } else {
+        "Extensions (⌘4)".to_string()
+    };
 
-    let mut sidebar = v_flex()
-        .w(px(210.0))
+    let mut rail = gpui_kit::component::v_flex()
+        .w(px(50.0))
+        .flex_shrink_0()
         .h_full()
-        .p_3()
-        .gap_1p5()
+        .py_3()
+        .items_center()
+        .gap_2()
         .border_r_1()
         .border_color(border)
         .bg(secondary)
-        .child(
-            v_flex()
-                .pb_2()
-                .gap_0p5()
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(gpui_kit::FontWeight::BOLD)
-                        .text_color(fg)
-                        .child("yomichan_rs"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(SharedString::from(format!("IPC {}", shell.ipc_addr))),
-                ),
-        )
-        .child(nav_button(
-            "nav-search",
+        .child(rail_icon_button(
+            "rail-search",
             IconName::Search,
-            "Search".to_string(),
-            ActivePage::Search,
-            &shell.active_page,
+            "Search (⌘1)".to_string(),
+            shell.active_page == ActivePage::Search,
+            None,
+            |this, _, cx| this.select_page(ActivePage::Search, cx),
             cx,
         ))
-        .child(nav_button(
-            "nav-dicts",
+        .child(rail_icon_button(
+            "rail-dicts",
             IconName::BookOpen,
-            format!("Dictionaries ({dict_count})"),
-            ActivePage::Dictionaries,
-            &shell.active_page,
+            dicts_tip,
+            shell.active_page == ActivePage::Dictionaries,
+            None,
+            |this, _, cx| this.select_page(ActivePage::Dictionaries, cx),
             cx,
         ))
-        .child(anki_row)
-        .child(ext_row)
-        .child(nav_button(
-            "nav-settings",
-            IconName::Settings,
-            "Settings".to_string(),
-            ActivePage::Settings,
-            &shell.active_page,
+        .child(rail_icon_button(
+            "rail-anki",
+            IconName::Inbox,
+            anki_tip,
+            shell.active_page == ActivePage::Anki,
+            anki_dot,
+            |this, _, cx| this.select_page(ActivePage::Anki, cx),
+            cx,
+        ))
+        .child(rail_icon_button(
+            "rail-extensions",
+            IconName::Layers,
+            ext_tip,
+            shell.active_page == ActivePage::Extensions,
+            ext_dot,
+            |this, _, cx| this.select_page(ActivePage::Extensions, cx),
             cx,
         ));
 
-    if !shell.extensions.is_empty() {
-        sidebar = sidebar.child(
-            div()
-                .pt_2()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child("EXTENSIONS"),
-        );
-        for ext in &shell.extensions {
-            let target = ActivePage::Extension(ext.id.to_string());
-            let is_active = shell.active_page == target;
-            let mut btn = Button::new(SharedString::from(format!("nav-ext-{}", ext.id)))
-                .w_full()
-                .justify_start()
-                .small()
-                .icon(Icon::new(IconName::Layers))
-                .label(ext.title);
-            btn = if is_active { btn.primary() } else { btn.ghost() };
-            sidebar = sidebar.child(btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.select_page(target.clone(), cx);
-            })));
-        }
+    for ext in &shell.extensions {
+        let target = ActivePage::Extension(ext.id.to_string());
+        let is_active = shell.active_page == target;
+        let tip = ext.title.to_string();
+        let target_click = target.clone();
+        rail = rail.child(rail_icon_button(
+            format!("rail-ext-{}", ext.id),
+            IconName::Code,
+            tip,
+            is_active,
+            None,
+            move |this, _, cx| this.select_page(target_click.clone(), cx),
+            cx,
+        ));
     }
 
-    sidebar
-        .child(div().flex_1())
-        .child(Tag::secondary().small().child("Core Host"))
+    rail.child(div().flex_1())
+        .child(render_profile_rail_picker(shell, cx))
+        .child(rail_icon_button(
+            "rail-settings",
+            IconName::Settings,
+            "Settings (⌘5)".to_string(),
+            shell.active_page == ActivePage::Settings,
+            None,
+            |this, _, cx| this.select_page(ActivePage::Settings, cx),
+            cx,
+        ))
         .into_any_element()
 }

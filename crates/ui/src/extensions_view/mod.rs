@@ -314,7 +314,7 @@ fn render_extension_card(
                 ),
         );
 
-    let mut action_bar = h_flex().w_full().items_center().gap_2().pt_1();
+    let mut action_bar = h_flex().w_full().flex_wrap().items_center().gap_2().pt_1();
 
     match manifest.mode {
         ExtensionMode::OnDemand => {
@@ -429,6 +429,8 @@ fn render_extension_card(
 
     v_flex()
         .w_full()
+        .h_full()
+        .min_w(px(0.0))
         .gap_1p5()
         .p_3()
         .rounded_lg()
@@ -451,6 +453,7 @@ fn render_extension_card(
                 .truncate()
                 .child(SharedString::from(manifest.command.clone())),
         )
+        .child(div().flex_1())
         .child(action_bar)
         .into_any_element()
 }
@@ -537,7 +540,7 @@ impl Render for ExtensionsView {
                     ),
             );
 
-        let mut list = v_flex().w_full().gap_2p5().pr_3();
+        let mut list = v_flex().w_full().gap_3().pr_3().pb_4();
         if snapshot.is_empty() {
             list = list.child(
                 v_flex()
@@ -563,8 +566,23 @@ impl Render for ExtensionsView {
                     ),
             );
         } else {
-            for (idx, (path, manifest, running)) in snapshot.into_iter().enumerate() {
-                list = list.child(render_extension_card(idx, path, manifest, running, cx));
+            let mut iter = snapshot.into_iter().enumerate();
+            while let Some((idx_a, (path_a, manifest_a, running_a))) = iter.next() {
+                let mut row = h_flex().w_full().gap_3().items_stretch().child(
+                    div().flex_1().min_w(px(0.0)).child(render_extension_card(
+                        idx_a, path_a, manifest_a, running_a, cx,
+                    )),
+                );
+                if let Some((idx_b, (path_b, manifest_b, running_b))) = iter.next() {
+                    row = row.child(
+                        div().flex_1().min_w(px(0.0)).child(render_extension_card(
+                            idx_b, path_b, manifest_b, running_b, cx,
+                        )),
+                    );
+                } else {
+                    row = row.child(div().flex_1().min_w(px(0.0)));
+                }
+                list = list.child(row);
             }
         }
 
