@@ -12,15 +12,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use clap::Parser;
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::Theme;
 use tokio::sync::mpsc as async_mpsc;
 use tracing_subscriber::EnvFilter;
 use ycdrs_ui::{
     PendingNotesDb, PopupCallbacks, PopupController, SharedAnkiTermCache, SharedExtensionsManager,
-    SharedLastMinedTarget, SharedRecentLookups, SharedSessionMinedTerms, SharedUiActionRegistry,
-    SharedUiSettings, SharedYomichan, default_anki_cache_path, default_db_path,
-    default_drafts_path, default_extensions_dir, default_recent_lookups_path,
-    default_ui_settings_path,
+    SharedLastMinedTarget, SharedRecentLookups, SharedSessionMinedTerms, SharedStats,
+    SharedUiActionRegistry, SharedUiSettings, SharedYomichan, default_anki_cache_path,
+    default_db_path, default_drafts_path, default_extensions_dir, default_recent_lookups_path,
+    default_stats_path, default_ui_settings_path,
 };
 use ycdrs_ipc::{IpcServer, default_ipc_addr};
 
@@ -71,6 +71,10 @@ fn main() -> anyhow::Result<()> {
     });
     let session_mined = SharedSessionMinedTerms::new();
     let recent_lookups = SharedRecentLookups::open(default_recent_lookups_path());
+    let stats = SharedStats::open(default_stats_path()).unwrap_or_else(|err| {
+        tracing::warn!("Could not open stats DB, falling back to in-memory: {err}");
+        SharedStats::in_memory().expect("in-memory stats")
+    });
     let ui_settings = SharedUiSettings::load_or_default(default_ui_settings_path());
     let last_mined = SharedLastMinedTarget::new();
     let ipc_addr = cli.ipc_addr.clone();
@@ -87,6 +91,7 @@ fn main() -> anyhow::Result<()> {
             last_mined: last_mined.clone(),
             session_mined: session_mined.clone(),
             recent_lookups: recent_lookups.clone(),
+            stats: stats.clone(),
             ui_actions: ui_actions.clone(),
             ui_tx: ui_tx.clone(),
             popup_active: popup.active_flag(),
@@ -128,17 +133,19 @@ fn main() -> anyhow::Result<()> {
     let anki_cache_app = anki_cache.clone();
     let session_mined_app = session_mined.clone();
     let recent_lookups_app = recent_lookups.clone();
+    let stats_app = stats.clone();
     let ui_actions_app = ui_actions.clone();
     app.run(move |cx| {
         app_icon::set_macos_dock_icon();
         gpui_kit::init(cx);
-        ycdrs_ui::apply_sharp_theme(ThemeMode::Dark, cx);
+        ycdrs_ui::apply_app_theme(ui_settings.theme(), cx);
         Theme::global_mut(cx).notification.placement = gpui_kit::Anchor::BottomRight;
         cx.set_global(ycd.clone());
         cx.set_global(drafts.clone());
         cx.set_global(anki_cache_app.clone());
         cx.set_global(session_mined_app.clone());
         cx.set_global(recent_lookups_app.clone());
+        cx.set_global(stats_app.clone());
         cx.set_global(ui_settings.clone());
         cx.set_global(last_mined.clone());
         cx.set_global(ext_mgr_app.clone());
@@ -147,11 +154,14 @@ fn main() -> anyhow::Result<()> {
         {
             let ui_actions_quit = ui_actions_app.clone();
             let ext_mgr_quit = ext_mgr_app.clone();
+            let stats_quit = stats_app.clone();
             cx.on_app_quit(move |_| {
                 let ui_actions_quit = ui_actions_quit.clone();
                 let ext_mgr_quit = ext_mgr_quit.clone();
+                let stats_quit = stats_quit.clone();
                 async move {
                     ycdrs_ui::term_audio::stop_audio();
+                    let _ = stats_quit.flush_blocking();
                     ui_actions_quit.broadcast_shutdown();
                     ext_mgr_quit.stop_all();
                 }
@@ -162,11 +172,24 @@ fn main() -> anyhow::Result<()> {
         {
             let ycd_sync = ycd.clone();
             let cache_sync = anki_cache_app.clone();
+            let stats_sync = stats_app.clone();
+            let drafts_sync = drafts.clone();
+            let include_knowledge = ui_settings.stats().is_anki_knowledge_active();
             cx.background_executor()
                 .spawn(async move {
-                    if let Err(err) = cache_sync.sync_active_profile_blocking(&ycd_sync) {
+                    if let Err(err) = cache_sync
+                        .sync_active_profile_with_knowledge_blocking(&ycd_sync, include_knowledge)
+                    {
                         tracing::debug!("Startup Anki cache sync skipped/offline: {err}");
                     }
+                    let profile = ycd_sync.active_profile_name();
+                    let anki_terms = cache_sync.terms_for_active_profile(&ycd_sync);
+                    let drafted_terms = drafts_sync.drafted_terms_for_profile(&profile);
+                    let _ = stats_sync.refresh_home_summary_blocking(
+                        &profile,
+                        anki_terms,
+                        drafted_terms,
+                    );
                 })
                 .detach();
         }

@@ -14,6 +14,7 @@ mod paths;
 mod payload;
 mod protocol;
 mod server;
+mod theme;
 mod transport;
 
 #[cfg(test)]
@@ -43,8 +44,9 @@ pub use payload::{
 pub use protocol::{
     CardUpdated, DEFAULT_IPC_HOST, DEFAULT_IPC_PORT, DraftNotePayload, ExtensionActionRequest,
     ExtensionActionResponse, ExtensionPopupState, HoverMatch, IpcError, IpcRequest, IpcResponse,
-    IpcResult, SLOT_POPUP_HEADER, SLOT_SEARCH_HEADER, SLOT_SENTENCE_TOOLBAR,
+    IpcResult, SLOT_POPUP_HEADER, SLOT_SEARCH_HEADER, SLOT_SENTENCE_TOOLBAR, SLOT_STATS_HEADER,
     SelectedEntrySnapshot, SelectedEntrySource, UiActionContext, UiActionDescriptor,
     UpdateLastCardTarget, default_ipc_addr,
 };
 pub use server::{IpcServer, RequestHandler};
+pub use theme::{AppTheme, read_saved_app_theme, read_saved_app_theme_from};

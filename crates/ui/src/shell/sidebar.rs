@@ -171,9 +171,9 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
         "Anki (⌘3)".to_string()
     };
     let ext_tip = if shell.cached_ext_running_count > 0 {
-        format!("Extensions ({} active) (⌘4)", shell.cached_ext_running_count)
+        format!("Extensions ({} active) (⌘5)", shell.cached_ext_running_count)
     } else {
-        "Extensions (⌘4)".to_string()
+        "Extensions (⌘5)".to_string()
     };
 
     let mut rail = gpui_kit::component::v_flex()
@@ -214,6 +214,15 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
             cx,
         ))
         .child(rail_icon_button(
+            "rail-stats",
+            IconName::ChartPie,
+            "Statistics (⌘4)".to_string(),
+            shell.active_page == ActivePage::Stats,
+            None,
+            |this, _, cx| this.select_page(ActivePage::Stats, cx),
+            cx,
+        ))
+        .child(rail_icon_button(
             "rail-extensions",
             IconName::Layers,
             ext_tip,
@@ -244,7 +253,7 @@ pub fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElemen
         .child(rail_icon_button(
             "rail-settings",
             IconName::Settings,
-            "Settings (⌘5)".to_string(),
+            "Settings (⌘6)".to_string(),
             shell.active_page == ActivePage::Settings,
             None,
             |this, _, cx| this.select_page(ActivePage::Settings, cx),

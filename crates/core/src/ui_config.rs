@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 #[cfg(feature = "gpui")]
 use gpui_kit::{Global, Modifiers};
 use serde::{Deserialize, Serialize};
-pub use ycdrs_ipc::default_ui_settings_path;
+pub use ycdrs_ipc::{AppTheme, default_ui_settings_path};
 
 fn default_true() -> bool {
     true
@@ -103,6 +103,145 @@ pub struct DictGroup {
     pub collapsed: bool,
 }
 
+/// Granular feature toggles for statistics collection and display.
+///
+/// Every toggle defaults to `true` for backward compatibility and can be switched off
+/// individually or all at once via [`Self::disable_all`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsSettings {
+    /// Master switch for statistics collection and dashboard rendering.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Record intentional lookup events into `stats.db`.
+    #[serde(default = "default_true")]
+    pub track_lookups: bool,
+    /// Record card mining/drafting events into `stats.db`.
+    #[serde(default = "default_true")]
+    pub track_mining: bool,
+    /// Sync Anki card knowledge states (`New`/`Learning`/`Review`/`Mature`) into local cache
+    /// on startup and manual Refresh only (never on lookup hot paths).
+    #[serde(default = "default_true")]
+    pub sync_anki_knowledge: bool,
+    /// Accept `RecordStatEvent` IPC events from extensions (e.g. `mpv`, `ycdrs-statplus`).
+    #[serde(default = "default_true")]
+    pub track_custom_events: bool,
+    /// Show the compact stats panel on the Search Home dashboard.
+    #[serde(default = "default_true")]
+    pub show_home_stats: bool,
+    /// Show activity heatmaps on Home and Statistics pages.
+    #[serde(default = "default_true")]
+    pub show_heatmap: bool,
+    /// Allow clicking heatmap days to inspect words looked up and mined that day.
+    #[serde(default = "default_true")]
+    pub show_day_inspector: bool,
+    /// Show daily lookup/mining bar charts on Home and Statistics pages.
+    #[serde(default = "default_true")]
+    pub show_trend_chart: bool,
+    /// Show the "Keep Looking Up (3+×)" unmined repeats section and Home KPI.
+    #[serde(default = "default_true")]
+    pub show_unmined_repeats: bool,
+    /// Show the "Mature Card Lookups" section (requires cached Anki knowledge).
+    #[serde(default = "default_true")]
+    pub show_mature_lookups: bool,
+    /// Show the frequency bands distribution section on the Statistics page.
+    #[serde(default = "default_true")]
+    pub show_frequency_bands: bool,
+    /// Show the lookup source breakdown section on the Statistics page.
+    #[serde(default = "default_true")]
+    pub show_source_breakdown: bool,
+    /// Show collapsible extension-specific statistics groups (e.g. `mpv` episodes).
+    #[serde(default = "default_true")]
+    pub show_extension_stats: bool,
+    /// Persisted fold state per extension ID inside `StatsView` (`extension_id -> collapsed`).
+    #[serde(default)]
+    pub collapsed_stat_extensions: BTreeMap<String, bool>,
+}
+
+impl Default for StatsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            track_lookups: true,
+            track_mining: true,
+            sync_anki_knowledge: true,
+            track_custom_events: true,
+            show_home_stats: true,
+            show_heatmap: true,
+            show_day_inspector: true,
+            show_trend_chart: true,
+            show_unmined_repeats: true,
+            show_mature_lookups: true,
+            show_frequency_bands: true,
+            show_source_breakdown: true,
+            show_extension_stats: true,
+            collapsed_stat_extensions: BTreeMap::new(),
+        }
+    }
+}
+
+impl StatsSettings {
+    /// Turns off the master switch and every individual collection/display toggle
+    /// (preserving user fold preferences).
+    pub fn disable_all(&mut self) {
+        self.enabled = false;
+        self.track_lookups = false;
+        self.track_mining = false;
+        self.sync_anki_knowledge = false;
+        self.track_custom_events = false;
+        self.show_home_stats = false;
+        self.show_heatmap = false;
+        self.show_day_inspector = false;
+        self.show_trend_chart = false;
+        self.show_unmined_repeats = false;
+        self.show_mature_lookups = false;
+        self.show_frequency_bands = false;
+        self.show_source_breakdown = false;
+        self.show_extension_stats = false;
+    }
+
+    /// Turns on the master switch and every individual collection/display toggle
+    /// (preserving user fold preferences).
+    pub fn enable_all(&mut self) {
+        let collapsed = std::mem::take(&mut self.collapsed_stat_extensions);
+        *self = Self::default();
+        self.collapsed_stat_extensions = collapsed;
+    }
+
+    /// Returns `true` when the master switch and every sub-toggle are turned off.
+    pub fn is_all_disabled(&self) -> bool {
+        !self.enabled
+            && !self.track_lookups
+            && !self.track_mining
+            && !self.sync_anki_knowledge
+            && !self.track_custom_events
+            && !self.show_home_stats
+            && !self.show_heatmap
+            && !self.show_day_inspector
+            && !self.show_trend_chart
+            && !self.show_unmined_repeats
+            && !self.show_mature_lookups
+            && !self.show_frequency_bands
+            && !self.show_source_breakdown
+            && !self.show_extension_stats
+    }
+
+    pub fn is_lookup_tracking_active(&self) -> bool {
+        self.enabled && self.track_lookups
+    }
+
+    pub fn is_mining_tracking_active(&self) -> bool {
+        self.enabled && self.track_mining
+    }
+
+    pub fn is_anki_knowledge_active(&self) -> bool {
+        self.enabled && self.sync_anki_knowledge
+    }
+
+    pub fn is_custom_events_active(&self) -> bool {
+        self.enabled && self.track_custom_events
+    }
+}
+
 /// Persisted UI preferences stored outside the core `yomichan_rs` database.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSettings {
@@ -135,6 +274,12 @@ pub struct UiSettings {
     /// Maximum nesting depth for recursive hover popups (clamped `1..=8`).
     #[serde(default = "default_hover_max_depth")]
     pub hover_max_depth: u8,
+    /// Active UI color theme shared across host and extensions.
+    #[serde(default)]
+    pub theme: AppTheme,
+    /// Granular statistics collection and display toggles.
+    #[serde(default)]
+    pub stats: StatsSettings,
 }
 
 impl Default for UiSettings {
@@ -149,6 +294,8 @@ impl Default for UiSettings {
             hover_scan_trigger: HoverScanTrigger::Shift,
             hover_popup_mode: HoverPopupMode::Auto,
             hover_max_depth: default_hover_max_depth(),
+            theme: AppTheme::default(),
+            stats: StatsSettings::default(),
         }
     }
 }
@@ -334,6 +481,44 @@ impl SharedUiSettings {
 
     pub fn set_hover_max_depth(&self, val: u8) {
         self.update(|s| s.hover_max_depth = val.clamp(1, 8));
+    }
+
+    pub fn theme(&self) -> AppTheme {
+        self.inner.load().theme
+    }
+
+    pub fn set_theme(&self, val: AppTheme) {
+        self.update(|s| s.theme = val);
+    }
+
+    /// Returns a cloned snapshot of the current [`StatsSettings`].
+    pub fn stats(&self) -> StatsSettings {
+        self.inner.load().stats.clone()
+    }
+
+    /// Mutates and persists [`StatsSettings`].
+    pub fn update_stats(&self, f: impl FnOnce(&mut StatsSettings)) {
+        self.update(|s| f(&mut s.stats));
+    }
+
+    /// Returns whether an extension's statistics group is folded (defaults to `false`).
+    pub fn is_stat_extension_collapsed(&self, extension_id: &str) -> bool {
+        self.inner
+            .load()
+            .stats
+            .collapsed_stat_extensions
+            .get(extension_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Persists the fold state of an extension's statistics group.
+    pub fn set_stat_extension_collapsed(&self, extension_id: &str, collapsed: bool) {
+        self.update(|s| {
+            s.stats
+                .collapsed_stat_extensions
+                .insert(extension_id.to_string(), collapsed);
+        });
     }
 }
 
@@ -554,5 +739,62 @@ collapsed = true
         assert!(!HoverScanTrigger::Auto.matches_flags(false, true, false, false));
         assert!(!HoverScanTrigger::Auto.matches_flags(false, false, true, false));
         assert!(!HoverScanTrigger::Auto.matches_flags(false, false, false, true));
+    }
+
+    #[test]
+    fn theme_defaults_on_legacy_toml_and_roundtrips() {
+        let defaults = UiSettings::default();
+        assert_eq!(defaults.theme, super::AppTheme::Dark);
+
+        let parsed: UiSettings =
+            toml::from_str("queue_notes_by_default = true\n").expect("parse legacy toml");
+        assert_eq!(parsed.theme, super::AppTheme::Dark);
+
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_ui_cfg_theme_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("ui_settings.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = SharedUiSettings::load_or_default(&path);
+        assert_eq!(store.theme(), super::AppTheme::Dark);
+        store.set_theme(super::AppTheme::KanagawaDragon);
+
+        let reloaded = SharedUiSettings::load_or_default(&path);
+        assert_eq!(reloaded.theme(), super::AppTheme::KanagawaDragon);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_settings_default_on_legacy_toml_and_toggle_all() {
+        let parsed: UiSettings =
+            toml::from_str("queue_notes_by_default = true\n").expect("parse legacy toml");
+        assert_eq!(parsed.stats, super::StatsSettings::default());
+        assert!(parsed.stats.is_lookup_tracking_active());
+        assert!(parsed.stats.is_mining_tracking_active());
+        assert!(parsed.stats.is_anki_knowledge_active());
+        assert!(parsed.stats.is_custom_events_active());
+
+        let dir = std::env::temp_dir().join(format!(
+            "yomichan_ui_cfg_stats_test_{}",
+            std::process::id()
+        ));
+        let path = dir.join("ui_settings.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = SharedUiSettings::load_or_default(&path);
+        store.update_stats(|s| s.disable_all());
+        assert!(store.stats().is_all_disabled());
+        assert!(!store.stats().is_lookup_tracking_active());
+
+        let reloaded = SharedUiSettings::load_or_default(&path);
+        assert!(reloaded.stats().is_all_disabled());
+
+        reloaded.update_stats(|s| s.enable_all());
+        assert_eq!(reloaded.stats(), super::StatsSettings::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

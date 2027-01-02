@@ -8,7 +8,8 @@ use crate::drafts::DEFAULT_PROFILE;
 
 pub use session::{SessionMineKind, SessionTermActivity, SharedSessionMinedTerms};
 pub use term_cache::{
-    AnkiCacheScope, SharedAnkiTermCache, active_anki_cache_scope, default_anki_cache_path,
+    AnkiCacheScope, CachedKnowledgeState, CachedTermMeta, SharedAnkiTermCache,
+    active_anki_cache_scope, default_anki_cache_path,
 };
 
 pub(crate) fn normalize_profile(profile: &str) -> String {

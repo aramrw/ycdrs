@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use ycdrs_ui::{
-    LastMinedTarget, SessionMineKind,
+    LastMinedTarget, LookupSource, MineAction, MineEventInput, SessionMineKind,
+    best_freq_rank_from_entry,
     drafts::{entry_from_serialized_json, payload_from_entry, synthetic_entry_from_term_reading},
-    lookup_text,
+    lookup_text, unix_now_secs,
 };
 use ycdrs_ipc::{DraftNotePayload, IpcResponse, UpdateLastCardTarget};
 use yomichan_rs::anki::{MediaInput, NoteBuildOptions, NoteUpdateOptions};
@@ -50,6 +51,31 @@ impl IpcContext {
                 self.last_mined.set_draft(id, &target_profile);
                 self.session_mined
                     .record(&target_profile, &draft.term, SessionMineKind::DraftSave);
+                if self.ui_settings.stats().is_mining_tracking_active() {
+                    let freq_rank = draft
+                        .serialized_entry_json
+                        .as_deref()
+                        .and_then(entry_from_serialized_json)
+                        .and_then(|e| best_freq_rank_from_entry(&e));
+                    let deck = self
+                        .ycd
+                        .0
+                        .read()
+                        .anki()
+                        .active_term_cache_scope()
+                        .map(|(d, _)| d)
+                        .unwrap_or_default();
+                    self.stats.record_mine(MineEventInput {
+                        ts: unix_now_secs(),
+                        profile: target_profile.clone(),
+                        term: draft.term.clone(),
+                        reading: draft.reading.clone(),
+                        action: MineAction::DraftCreate,
+                        source: LookupSource::Extension,
+                        deck,
+                        freq_rank,
+                    });
+                }
                 let _ = self.ui_tx.send(HostUiEvent::RefreshDrafts);
                 IpcResponse::DraftQueued { id }
             }
@@ -303,6 +329,23 @@ impl IpcContext {
         match anki.overwrite_note_preserving_term(note_id as isize, &entry, &opts) {
             Ok(()) => {
                 self.last_mined.set_anki_note(note_id);
+                if self.ui_settings.stats().is_mining_tracking_active() {
+                    let profile = self.ycd.active_profile_name();
+                    let deck = anki
+                        .active_term_cache_scope()
+                        .map(|(d, _)| d)
+                        .unwrap_or_default();
+                    self.stats.record_mine(MineEventInput {
+                        ts: unix_now_secs(),
+                        profile,
+                        term: primary_term,
+                        reading: primary_reading,
+                        action: MineAction::AnkiOverwrite,
+                        source: LookupSource::Extension,
+                        deck,
+                        freq_rank: best_freq_rank_from_entry(&entry),
+                    });
+                }
                 IpcResponse::CardUpdated {
                     target: "anki".to_string(),
                     id: note_id,

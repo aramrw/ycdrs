@@ -734,6 +734,35 @@ impl MpvOverlayView {
                     };
                     this.host_popup_shown = true;
                     this.hover_popup_active = true;
+                    if let Some(reporter) = this.backend.stats_reporter().cloned() {
+                        let term = this.last_hovered_term.clone();
+                        let subject = crate::media_mine::extract_video_name(&this.mpv_state)
+                            .map(ToOwned::to_owned);
+                        if let Some(subject) = subject {
+                            cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                                let mut cx = cx.clone();
+                                async move {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(400))
+                                        .await;
+                                    let _ = this.update(&mut cx, |this, _| {
+                                        if this.lookup_gen == gen && this.host_popup_shown {
+                                            let pos_ratio = this
+                                                .mpv_client
+                                                .live_time_pos()
+                                                .get()
+                                                .zip(this.mpv_state.duration)
+                                                .and_then(|(pos, dur)| {
+                                                    (dur > 0.0).then(|| (pos / dur).clamp(0.0, 1.0))
+                                                });
+                                            reporter.record_lookup(subject, term, pos_ratio);
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
+                    }
                     cx.notify();
                 });
             }

@@ -115,7 +115,7 @@ fn strip_extension(name: &str, known_only: bool) -> &str {
     }
 }
 
-fn extract_video_name(mpv_state: &MpvState) -> Option<&str> {
+pub(crate) fn extract_video_name(mpv_state: &MpvState) -> Option<&str> {
     if let Some(path) = mpv_state
         .media_path
         .as_deref()
@@ -187,19 +187,37 @@ pub fn build_mpv_tags(mpv_state: &MpvState, timestamp_sec: Option<f64>) -> Vec<S
 
 /// Host IPC backend connecting `yomichan-mpv` to a running `yomichan-app` instance.
 #[derive(Clone)]
-pub struct LookupBackend(IpcClient);
+pub struct LookupBackend {
+    client: IpcClient,
+    stats_reporter: Option<crate::stats_reporter::MpvStatsReporter>,
+}
 
 impl LookupBackend {
     pub fn new(client: IpcClient) -> Self {
-        Self(client)
+        Self {
+            client,
+            stats_reporter: None,
+        }
+    }
+
+    pub fn with_stats_reporter(
+        mut self,
+        reporter: crate::stats_reporter::MpvStatsReporter,
+    ) -> Self {
+        self.stats_reporter = Some(reporter);
+        self
     }
 
     pub fn client(&self) -> &IpcClient {
-        &self.0
+        &self.client
+    }
+
+    pub fn stats_reporter(&self) -> Option<&crate::stats_reporter::MpvStatsReporter> {
+        self.stats_reporter.as_ref()
     }
 
     pub fn lookup_query(&self, query: &str) -> anyhow::Result<Vec<TermDictionaryEntry>> {
-        match self.0.lookup(query, None)? {
+        match self.client.lookup(query, None)? {
             IpcResponse::LookupResult { entries, .. } => Ok(entries),
             IpcResponse::Error { message } => anyhow::bail!(message),
             other => anyhow::bail!("unexpected IPC lookup response: {other:?}"),
@@ -227,7 +245,13 @@ impl LookupBackend {
             .or(mpv_state.time_pos);
         let tags = build_mpv_tags(mpv_state, timestamp_sec);
 
-        self.submit_entry_with_media(entry, sentence, &media, tags)
+        self.submit_entry_with_media(
+            entry,
+            sentence,
+            &media,
+            tags,
+            extract_video_name(mpv_state),
+        )
     }
 
     fn build_clip_payload(
@@ -292,7 +316,10 @@ impl LookupBackend {
         let tags = build_mpv_tags(mpv_state, Some(clip.start_sec));
         let media = extract_media(mpv_state, clip);
         let payload = self.build_clip_payload(None, term, sentence, &media, tags);
-        self.0.queue_anki_draft(payload)?;
+        self.client.queue_anki_draft(payload)?;
+        if let (Some(rep), Some(subj)) = (&self.stats_reporter, extract_video_name(mpv_state)) {
+            rep.record_mine(subj.to_string());
+        }
         Ok("Sent to Host".to_string())
     }
 
@@ -308,7 +335,7 @@ impl LookupBackend {
         let tags = build_mpv_tags(mpv_state, Some(clip.start_sec));
         let media = extract_media(mpv_state, clip);
         let payload = self.build_clip_payload(entry, term, sentence, &media, tags);
-        let CardUpdated { term, .. } = self.0.overwrite_anki_note(note_id, payload)?;
+        let CardUpdated { term, .. } = self.client.overwrite_anki_note(note_id, payload)?;
         if term.trim().is_empty() {
             Ok(format!("Overwrote Anki Note ({note_id})"))
         } else {
@@ -341,7 +368,7 @@ impl LookupBackend {
             target: resolved_target,
             id: _id,
             term,
-        } = self.0.update_last_card_with_target(
+        } = self.client.update_last_card_with_target(
             sentence_opt,
             audio_path,
             image_path,
@@ -366,6 +393,7 @@ impl LookupBackend {
         sentence: Option<&str>,
         media: &ExtractedMedia,
         tags: Vec<String>,
+        subject: Option<&str>,
     ) -> anyhow::Result<String> {
         let mut payload = payload_from_entry(
             entry,
@@ -378,7 +406,10 @@ impl LookupBackend {
                 payload.tags.push(tag);
             }
         }
-        self.0.queue_anki_draft(payload)?;
+        self.client.queue_anki_draft(payload)?;
+        if let (Some(rep), Some(subj)) = (&self.stats_reporter, subject) {
+            rep.record_mine(subj.to_string());
+        }
         Ok("Sent to Host".to_string())
     }
 }

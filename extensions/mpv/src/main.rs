@@ -4,6 +4,7 @@ mod media_mine;
 mod mpv_ipc;
 mod mpv_launcher;
 mod overlay;
+mod stats_reporter;
 mod sub_tracks;
 mod trim_popup;
 
@@ -18,12 +19,10 @@ use std::time::Duration;
 use clap::Parser;
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Bounds, Entity, KeyBinding, Point, Size, Styled as _,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    component::ThemeMode,
-    px,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, px,
 };
 use tracing_subscriber::EnvFilter;
-use ycdrs_ext_ui::{activate_app, apply_sharp_theme};
+use ycdrs_ext_ui::{activate_app, apply_saved_app_theme};
 use ycdrs_ipc::{
     ExtensionAction, ExtensionMode, ExternalExtensionManifest, IpcClient, default_ipc_addr,
     install_current_exe_manifest,
@@ -31,9 +30,10 @@ use ycdrs_ipc::{
 
 use config::{SharedMpvConfig, default_mpv_config_path};
 use config_window::ConfigWindowView;
-use media_mine::LookupBackend;
+use media_mine::{LookupBackend, extract_video_name};
 use mpv_ipc::{MpvClient, MpvEvent, MpvState};
 use mpv_launcher::{ManagedMpv, expand_media_targets};
+use stats_reporter::MpvStatsReporter;
 use overlay::{
     CopySelection, DismissPopup, MpvOverlayView, OpenSearchWindow, SeekBackLong, SeekBackShort,
     SeekForwardLong, SeekForwardShort, SubDelayEarlier, SubDelayLater, SubDelayReset, SubSeekNext,
@@ -107,7 +107,7 @@ fn run_config_only(socket: PathBuf, auto_hover: bool) {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.run(move |cx| {
         gpui_kit::init(cx);
-        apply_sharp_theme(ThemeMode::Dark, cx);
+        apply_saved_app_theme(cx);
 
         cx.on_window_closed(|cx, _| {
             cx.quit();
@@ -453,7 +453,9 @@ fn main() -> anyhow::Result<()> {
         );
     }
     tracing::info!("Connected to ycdrs host at {}", cli.ipc_addr);
-    let backend = LookupBackend::new(client);
+    let stats_reporter = MpvStatsReporter::new(cli.ipc_addr.clone());
+    let stats_reporter_shutdown = stats_reporter.clone();
+    let backend = LookupBackend::new(client).with_stats_reporter(stats_reporter.clone());
 
     let auto_hover = cli.auto_hover;
     let config = SharedMpvConfig::load_or_default(default_mpv_config_path(), auto_hover);
@@ -500,7 +502,7 @@ fn main() -> anyhow::Result<()> {
 
     app.run(move |cx| {
         gpui_kit::init(cx);
-        apply_sharp_theme(ThemeMode::Dark, cx);
+        apply_saved_app_theme(cx);
         cx.bind_keys([
             KeyBinding::new("escape", DismissPopup, Some("MpvOverlay")),
             KeyBinding::new("cmd-k", OpenSearchWindow, Some("MpvOverlay")),
@@ -539,13 +541,30 @@ fn main() -> anyhow::Result<()> {
         host.open_overlay(true, cx);
 
         let host_loop = host.clone();
+        let reporter_loop = stats_reporter.clone();
 
         cx.spawn(move |cx: &mut AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 while let Some(ev) = event_rx.recv().await {
                     cx.update(|cx| {
+                        let sync_stats = matches!(
+                            ev,
+                            MpvEvent::Connected
+                                | MpvEvent::Disconnected
+                                | MpvEvent::Paused(_)
+                                | MpvEvent::MediaPath(_)
+                                | MpvEvent::MediaTitle(_)
+                        );
                         host_loop.mpv_state.borrow_mut().apply_event(&ev);
+                        if sync_stats {
+                            let st = host_loop.mpv_state.borrow();
+                            reporter_loop.update_playback(
+                                st.connected,
+                                st.paused,
+                                extract_video_name(&st).map(ToOwned::to_owned),
+                            );
+                        }
                         match &ev {
                             MpvEvent::Connected => {
                                 host_loop.ever_connected.set(true);
@@ -634,6 +653,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     managed_mpv.borrow_mut().stop();
+    stats_reporter_shutdown.shutdown();
     Ok(())
 }
 

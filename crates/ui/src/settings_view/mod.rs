@@ -257,6 +257,7 @@ impl SettingsView {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(backup) => {
                     this.sync_from_options();
+                    crate::apply_app_theme(this.ui_settings.theme(), cx);
                     push_toast(
                         window,
                         cx,

@@ -2,7 +2,7 @@ use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement, SharedString, Styled,
     assets::IconName,
     component::{
-        ActiveTheme, Icon, Sizable, ThemeMode,
+        ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::Input,
@@ -422,13 +422,30 @@ pub fn render_storage_section(
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
     let secondary = cx.theme().secondary;
-    let is_dark = cx.theme().mode.is_dark();
+    let active_theme = crate::active_app_theme(cx);
 
     let db_path = view.ycd.0.read().db_path().display().to_string();
     let drafts_path = default_drafts_path().display().to_string();
 
+    let mut theme_row = h_flex().w_full().flex_wrap().items_center().gap_1();
+    for (idx, val) in crate::AppTheme::ALL.iter().copied().enumerate() {
+        let mut btn = Button::new(("settings-theme", idx))
+            .xsmall()
+            .label(val.label());
+        btn = if active_theme == val {
+            btn.primary()
+        } else {
+            btn.outline()
+        };
+        theme_row = theme_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+            this.ui_settings.set_theme(val);
+            crate::apply_app_theme(val, cx);
+            cx.notify();
+        })));
+    }
+
     v_flex()
-        .gap_1()
+        .gap_2()
         .p_3()
         .border_1()
         .border_color(border)
@@ -436,61 +453,49 @@ pub fn render_storage_section(
         .child(
             h_flex()
                 .items_center()
-                .justify_between()
+                .gap_2()
+                .child(Icon::new(IconName::Database))
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Icon::new(IconName::Database))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(fg)
-                                .child("Appearance & Storage"),
-                        ),
-                )
-                .child(
-                    Button::new("settings-theme-toggle")
-                        .outline()
-                        .xsmall()
-                        .icon(Icon::new(if is_dark {
-                            IconName::Sun
-                        } else {
-                            IconName::Moon
-                        }))
-                        .label(if is_dark {
-                            "Switch to Light"
-                        } else {
-                            "Switch to Dark"
-                        })
-                        .on_click(|_, _, cx| {
-                            let next = if cx.theme().mode.is_dark() {
-                                ThemeMode::Light
-                            } else {
-                                ThemeMode::Dark
-                            };
-                            crate::apply_sharp_theme(next, cx);
-                        }),
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child("Appearance & Storage"),
                 ),
         )
         .child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(SharedString::from(format!("Database: {db_path}"))),
+            v_flex()
+                .gap_1()
+                .child(div().text_xs().text_color(muted).child("Theme"))
+                .child(theme_row)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("High-contrast Dark/Light, or Kanagawa Dragon / Gruvbox Darker for softer contrast."),
+                ),
         )
         .child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(SharedString::from(format!("Drafts DB: {drafts_path}"))),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(muted)
-                .child(SharedString::from(format!("TCP IPC: {}", view.ipc_addr))),
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(SharedString::from(format!("Database: {db_path}"))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(SharedString::from(format!("Drafts DB: {drafts_path}"))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(SharedString::from(format!("TCP IPC: {}", view.ipc_addr))),
+                ),
         )
         .into_any_element()
 }

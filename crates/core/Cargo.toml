@@ -18,6 +18,7 @@ yomichanrs_importer.workspace = true
 ycdrs-ipc.workspace = true
 arc-swap.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 parking_lot.workspace = true
 rapidhash.workspace = true
 rusqlite.workspace = true

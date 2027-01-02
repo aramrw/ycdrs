@@ -14,6 +14,8 @@ pub const SLOT_SEARCH_HEADER: &str = "search.header";
 pub const SLOT_POPUP_HEADER: &str = "popup.header";
 /// Named UI slot inside an external sentence/subtitle toolbar (e.g. `yomichan-mpv`).
 pub const SLOT_SENTENCE_TOOLBAR: &str = "sentence.toolbar";
+/// Named UI slot inside `StatsView`'s header bar (for extensions such as `ycdrs-statplus`).
+pub const SLOT_STATS_HEADER: &str = "stats.header";
 
 /// Returns the default loopback IPC socket address (`127.0.0.1:19633`).
 pub fn default_ipc_addr() -> String {
@@ -257,6 +259,18 @@ pub enum IpcRequest {
     GetSelectedEntry,
     AppendPinnedPopupText {
         text: String,
+    },
+    RecordStatEvent {
+        extension_id: String,
+        event_type: String,
+        #[serde(default)]
+        subject: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        value_num: Option<f64>,
+        #[serde(default)]
+        meta_json: Option<String>,
     },
 }
 

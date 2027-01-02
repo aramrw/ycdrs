@@ -92,6 +92,8 @@ pub struct DictionaryPopupView {
     anki_check_gen: u64,
     feedback_banner: Option<(String, bool, u32)>,
     feedback_gen: u64,
+    dwell_task: Option<Task<()>>,
+    dwell_gen: u64,
     active_flag: Option<Arc<AtomicBool>>,
     active_count: Arc<AtomicUsize>,
     is_active_local: bool,
@@ -247,6 +249,8 @@ impl DictionaryPopupView {
             anki_check_gen: 0,
             feedback_banner: None,
             feedback_gen: 0,
+            dwell_task: None,
+            dwell_gen: 0,
             active_flag: None,
             active_count: Arc::new(AtomicUsize::new(0)),
             is_active_local: false,
@@ -426,6 +430,7 @@ impl DictionaryPopupView {
         self.pinned = false;
         self.feedback_banner = None;
         self.feedback_gen = self.feedback_gen.wrapping_add(1);
+        self.schedule_popup_dwell(&outcome, cx);
         self.check_anki_for_outcome(&outcome, cx);
         let active_profile = self.ycd.active_profile_name();
         let drafted = self.drafts.drafted_terms_for_profile(&active_profile);
@@ -530,6 +535,62 @@ impl DictionaryPopupView {
 
     pub fn results_view(&self) -> &Entity<LookupResultsView> {
         &self.results_view
+    }
+
+    fn schedule_popup_dwell(&mut self, outcome: &LookupOutcome, cx: &mut Context<Self>) {
+        self.dwell_task.take();
+        self.dwell_gen = self.dwell_gen.wrapping_add(1);
+        if outcome.entries.is_empty() {
+            return;
+        }
+        let gen = self.dwell_gen;
+        let outcome_bg = outcome.clone();
+        self.dwell_task = Some(cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.dwell_gen != gen {
+                        return;
+                    }
+                    let profile = this.ycd.active_profile_name();
+                    if let Some(hist) = cx.try_global::<crate::history::SharedRecentLookups>() {
+                        hist.record_outcome(&profile, &outcome_bg);
+                    }
+                    if this.ui_settings.stats().is_lookup_tracking_active() {
+                        if let Some(stats) = cx.try_global::<crate::stats::SharedStats>() {
+                            let primary_term = outcome_bg
+                                .entries
+                                .first()
+                                .and_then(|e| e.headwords.first())
+                                .map(|hw| hw.term.trim())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| outcome_bg.matched_text.trim());
+                            let anki_meta = cx
+                                .try_global::<SharedAnkiTermCache>()
+                                .and_then(|c| c.term_meta_for_active_profile(&this.ycd, primary_term));
+                            let in_drafts = this
+                                .drafts
+                                .drafted_terms_for_profile(&profile)
+                                .contains(&primary_term.to_lowercase());
+                            let lang = this.ycd.0.read().language().unwrap_or_default();
+                            if let Some(ev) = crate::stats::lookup_event_from_outcome(
+                                &outcome_bg,
+                                &profile,
+                                &lang,
+                                crate::stats::LookupSource::Popup,
+                                anki_meta,
+                                in_drafts,
+                            ) {
+                                stats.record_lookup(ev);
+                            }
+                        }
+                    }
+                });
+            }
+        }));
     }
 
     fn check_anki_for_outcome(&mut self, outcome: &LookupOutcome, cx: &mut Context<Self>) {

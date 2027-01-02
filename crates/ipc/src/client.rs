@@ -293,6 +293,31 @@ impl IpcClient {
         }
     }
 
+    pub fn record_stat_event(
+        &self,
+        extension_id: impl Into<String>,
+        event_type: impl Into<String>,
+        subject: Option<String>,
+        profile: Option<String>,
+        value_num: Option<f64>,
+        meta_json: Option<String>,
+    ) -> IpcResult<()> {
+        match self.send(&IpcRequest::RecordStatEvent {
+            extension_id: extension_id.into(),
+            event_type: event_type.into(),
+            subject,
+            profile,
+            value_num,
+            meta_json,
+        })? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(IpcError::Remote(message)),
+            other => Err(IpcError::UnexpectedResponse(format!(
+                "unexpected record_stat_event response: {other:?}"
+            ))),
+        }
+    }
+
     pub fn get_extension_popup_state(&self) -> IpcResult<ExtensionPopupState> {
         match self.send(&IpcRequest::GetExtensionPopupState)? {
             IpcResponse::ExtensionPopupState {

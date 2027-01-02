@@ -15,11 +15,12 @@ pub mod drafts;
 pub mod history;
 pub mod service;
 pub mod settings_backup;
+pub mod stats;
 pub mod ui_config;
 
 pub use anki_cache::{
-    AnkiCacheScope, SessionMineKind, SessionTermActivity, SharedAnkiTermCache,
-    SharedSessionMinedTerms, active_anki_cache_scope, default_anki_cache_path,
+    AnkiCacheScope, CachedKnowledgeState, CachedTermMeta, SessionMineKind, SessionTermActivity,
+    SharedAnkiTermCache, SharedSessionMinedTerms, active_anki_cache_scope, default_anki_cache_path,
 };
 pub use dom::{
     Declaration, DomNode, ElementNode, parse_html, parse_inline_declarations,
@@ -33,8 +34,7 @@ pub use drafts::{
     synthetic_entry_from_draft, synthetic_entry_from_term_reading,
 };
 pub use history::{
-    MAX_RECENT_PER_PROFILE, ProfileStatsSnapshot, RecentLookupItem, SharedRecentLookups,
-    default_recent_lookups_path,
+    MAX_RECENT_PER_PROFILE, RecentLookupItem, SharedRecentLookups, default_recent_lookups_path,
 };
 pub use service::{
     LookupOutcome, SharedYomichan, lookup_at_byte_offset, lookup_text, parse_outcome_doms,
@@ -44,7 +44,16 @@ pub use settings_backup::{
     DEFAULT_EXPORT_FILENAME, SETTINGS_BACKUP_SCHEMA_VERSION, SettingsBackup,
     capture_settings_backup, export_settings_to_path, import_settings_from_path,
 };
+pub use stats::{
+    CustomEventInput, DayBucket, DayEntryKind, DayInspectorEntry, DayInspectorSnapshot,
+    DifficultyBand, EXT_EVENT_DURATION_SEC, EXT_EVENT_SUBJECT_LOOKUP, EXT_EVENT_SUBJECT_MINE,
+    ExtensionStatsGroup, ExtensionSubjectStats, FrequencyBandCount, FullStatsSnapshot,
+    HeatmapCell, HeatmapMetric, HomeStatsSummary, LOOKUP_COOLDOWN_SECS, LookupEventInput,
+    LookupSource, MatureLookupItem, MineAction, MineEventInput, SharedStats, SourceBreakdownCount,
+    StatsRange, UnminedRepeatItem, best_freq_rank_from_entry, default_stats_path,
+    lookup_event_from_outcome, unix_now_secs,
+};
 pub use ui_config::{
-    DictGroup, HoverPopupMode, HoverScanTrigger, ResolvedPopupSurface, SharedUiSettings,
-    UiSettings, default_ui_settings_path,
+    AppTheme, DictGroup, HoverPopupMode, HoverScanTrigger, ResolvedPopupSurface, SharedUiSettings,
+    StatsSettings, UiSettings, default_ui_settings_path,
 };

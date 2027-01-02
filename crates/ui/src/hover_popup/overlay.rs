@@ -155,6 +155,8 @@ pub struct HoverPopupOverlay {
     root_tracker: HoverScanTracker,
     scan_gen: u64,
     scan_task: Option<Task<()>>,
+    dwell_gen: u64,
+    dwell_task: Option<Task<()>>,
     container_bounds: Rc<Cell<Bounds<Pixels>>>,
     on_root_highlight: Option<Rc<dyn Fn(Option<ActiveScanHighlight>, &mut App)>>,
 }
@@ -176,6 +178,8 @@ impl HoverPopupOverlay {
             root_tracker: HoverScanTracker::new(),
             scan_gen: 0,
             scan_task: None,
+            dwell_gen: 0,
+            dwell_task: None,
             container_bounds: Rc::new(Cell::new(Bounds::default())),
             on_root_highlight: None,
         }
@@ -191,6 +195,69 @@ impl HoverPopupOverlay {
 
     pub fn set_drafts(&mut self, drafts: Option<PendingNotesDb>) {
         self.drafts = drafts;
+    }
+
+    fn schedule_hover_dwell(&mut self, outcome: &LookupOutcome, cx: &mut Context<Self>) {
+        self.dwell_task.take();
+        self.dwell_gen = self.dwell_gen.wrapping_add(1);
+        if outcome.entries.is_empty() {
+            return;
+        }
+        let gen = self.dwell_gen;
+        let outcome_bg = outcome.clone();
+        self.dwell_task = Some(cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    if this.dwell_gen != gen || this.frames.is_empty() {
+                        return;
+                    }
+                    let profile = this.ycd.active_profile_name();
+                    if let Some(hist) = cx.try_global::<crate::history::SharedRecentLookups>() {
+                        hist.record_outcome(&profile, &outcome_bg);
+                    }
+                    let track_lookups = this
+                        .ui_settings
+                        .as_ref()
+                        .or_else(|| cx.try_global::<SharedUiSettings>())
+                        .is_none_or(|s| s.stats().is_lookup_tracking_active());
+                    if track_lookups {
+                        if let Some(stats) = cx.try_global::<crate::stats::SharedStats>() {
+                            let primary_term = outcome_bg
+                                .entries
+                                .first()
+                                .and_then(|e| e.headwords.first())
+                                .map(|hw| hw.term.trim())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| outcome_bg.matched_text.trim());
+                            let anki_meta = cx
+                                .try_global::<SharedAnkiTermCache>()
+                                .and_then(|c| c.term_meta_for_active_profile(&this.ycd, primary_term));
+                            let in_drafts = this
+                                .effective_drafts(cx)
+                                .is_some_and(|db| {
+                                    db.drafted_terms_for_profile(&profile)
+                                        .contains(&primary_term.to_lowercase())
+                                });
+                            let lang = this.ycd.0.read().language().unwrap_or_default();
+                            if let Some(ev) = crate::stats::lookup_event_from_outcome(
+                                &outcome_bg,
+                                &profile,
+                                &lang,
+                                crate::stats::LookupSource::Hover,
+                                anki_meta,
+                                in_drafts,
+                            ) {
+                                stats.record_lookup(ev);
+                            }
+                        }
+                    }
+                });
+            }
+        }));
     }
 
     pub fn set_ui_settings(&mut self, ui_settings: Option<SharedUiSettings>) {
@@ -447,6 +514,7 @@ impl HoverPopupOverlay {
             });
             let _ = existing;
             self.sync_frame_caches(&self.frames[depth - 1], cx);
+            self.schedule_hover_dwell(&outcome, cx);
             self.check_anki_for_frame(depth, &outcome, cx);
             cx.notify();
             return;
@@ -512,6 +580,7 @@ impl HoverPopupOverlay {
         };
         self.sync_frame_caches(&frame, cx);
         self.frames.push(frame);
+        self.schedule_hover_dwell(&outcome, cx);
         self.check_anki_for_frame(depth, &outcome, cx);
         cx.notify();
     }
@@ -523,6 +592,8 @@ impl HoverPopupOverlay {
         };
         self.scan_task.take();
         self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.dwell_task.take();
+        self.dwell_gen = self.dwell_gen.wrapping_add(1);
         let parent_depth = removed.depth - 1;
         self.set_parent_highlight(parent_depth, None, cx);
         if let Some(tracker) = self.tracker_mut(parent_depth) {
@@ -562,6 +633,8 @@ impl HoverPopupOverlay {
         let had_frames = !self.frames.is_empty();
         self.scan_task.take();
         self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.dwell_task.take();
+        self.dwell_gen = self.dwell_gen.wrapping_add(1);
         self.frames.clear();
         self.root_tracker.clear();
         self.set_parent_highlight(0, None, cx);
@@ -710,7 +783,18 @@ impl HoverPopupOverlay {
         let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
         let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
         let session_mined = cx.try_global::<SharedSessionMinedTerms>().cloned();
+        let stats = cx.try_global::<crate::stats::SharedStats>().cloned();
+        let track_mining = self
+            .ui_settings
+            .as_ref()
+            .or_else(|| cx.try_global::<SharedUiSettings>())
+            .is_none_or(|s| s.stats().is_mining_tracking_active());
         let cache_scope = active_anki_cache_scope(&self.ycd);
+        let deck_name = cache_scope
+            .as_ref()
+            .map(|s| s.deck.clone())
+            .unwrap_or_default();
+        let freq_rank = crate::stats::best_freq_rank_from_entry(&entry);
         let profile = self.ycd.active_profile_name();
         let on_drafts_changed = self.callbacks.on_drafts_changed.clone();
         let queue_default = self.queue_notes_default(cx);
@@ -733,6 +817,8 @@ impl HoverPopupOverlay {
                 let profile_for_bg = profile.clone();
                 let anki_cache_bg = anki_cache.clone();
                 let session_mined_bg = session_mined.clone();
+                let stats_bg = stats.clone();
+                let deck_bg = deck_name.clone();
                 let scope_bg = cache_scope.clone();
 
                 let (ok_kind, status, added_to_anki, drafted, session_count) = cx
@@ -758,6 +844,29 @@ impl HoverPopupOverlay {
                                     (&anki_cache_bg, &scope_bg)
                                 {
                                     cache.insert_term(scope, &primary_for_bg);
+                                }
+                            }
+                            if track_mining {
+                                if let Some(stats) = &stats_bg {
+                                    let action = match kind {
+                                        SessionMineKind::AnkiAdd => crate::stats::MineAction::AnkiAdd,
+                                        SessionMineKind::AnkiDuplicate => {
+                                            crate::stats::MineAction::AnkiDuplicate
+                                        }
+                                        SessionMineKind::DraftSave => {
+                                            crate::stats::MineAction::DraftCreate
+                                        }
+                                    };
+                                    stats.record_mine(crate::stats::MineEventInput {
+                                        ts: crate::stats::unix_now_secs(),
+                                        profile: profile_for_bg.clone(),
+                                        term: primary_for_bg.clone(),
+                                        reading: primary_reading_bg.clone(),
+                                        action,
+                                        source: crate::stats::LookupSource::Hover,
+                                        deck: deck_bg.clone(),
+                                        freq_rank,
+                                    });
                                 }
                             }
                             session_mined_bg

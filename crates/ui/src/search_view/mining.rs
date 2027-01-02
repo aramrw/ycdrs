@@ -16,6 +16,10 @@ use crate::anki_cache::{
 use crate::drafts::SharedLastMinedTarget;
 use crate::lookup_view::MineMode;
 use crate::service::LookupOutcome;
+use crate::stats::{
+    LookupSource, MineAction, MineEventInput, SharedStats, best_freq_rank_from_entry,
+    unix_now_secs,
+};
 use crate::toast::push_toast;
 use crate::ui_config::SharedUiSettings;
 
@@ -96,7 +100,18 @@ impl SearchView {
         let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
         let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
         let session_mined = cx.try_global::<SharedSessionMinedTerms>().cloned();
+        let stats = cx.try_global::<SharedStats>().cloned();
+        let track_mining = self
+            .ui_settings
+            .as_ref()
+            .or_else(|| cx.try_global::<SharedUiSettings>())
+            .is_none_or(|s| s.stats().is_mining_tracking_active());
         let cache_scope = active_anki_cache_scope(&this_ycd_ref(&self.ycd));
+        let deck_name = cache_scope
+            .as_ref()
+            .map(|s| s.deck.clone())
+            .unwrap_or_default();
+        let freq_rank = best_freq_rank_from_entry(&entry);
         let profile = self.ycd.active_profile_name();
         let queue_default = self
             .ui_settings
@@ -120,6 +135,8 @@ impl SearchView {
             let profile_for_bg = profile.clone();
             let anki_cache_bg = anki_cache.clone();
             let session_mined_bg = session_mined.clone();
+            let stats_bg = stats.clone();
+            let deck_bg = deck_name.clone();
             let scope_bg = cache_scope.clone();
 
             let (ok_kind, res, drafts_changed, added_to_anki, toast_msg, is_error, session_count) = cx
@@ -362,6 +379,25 @@ impl SearchView {
                         if added_to_anki {
                             if let (Some(cache), Some(scope)) = (&anki_cache_bg, &scope_bg) {
                                 cache.insert_term(scope, &primary_for_bg);
+                            }
+                        }
+                        if track_mining {
+                            if let Some(stats) = &stats_bg {
+                                let action = match kind {
+                                    SessionMineKind::AnkiAdd => MineAction::AnkiAdd,
+                                    SessionMineKind::AnkiDuplicate => MineAction::AnkiDuplicate,
+                                    SessionMineKind::DraftSave => MineAction::DraftCreate,
+                                };
+                                stats.record_mine(MineEventInput {
+                                    ts: unix_now_secs(),
+                                    profile: profile_for_bg.clone(),
+                                    term: primary_for_bg.clone(),
+                                    reading: primary_reading_bg.clone(),
+                                    action,
+                                    source: LookupSource::Search,
+                                    deck: deck_bg.clone(),
+                                    freq_rank,
+                                });
                             }
                         }
                         session_mined_bg

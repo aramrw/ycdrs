@@ -25,6 +25,8 @@ use crate::popup_view::{PopupCallbacks, PopupController};
 use crate::search_view::{SearchView, SearchViewEvent};
 use crate::service::SharedYomichan;
 use crate::settings_view::{SettingsView, SettingsViewEvent};
+use crate::stats::{SharedStats, default_stats_path};
+use crate::stats_view::{StatsView, StatsViewEvent};
 use crate::ui_actions::SharedUiActionRegistry;
 use crate::ui_config::SharedUiSettings;
 
@@ -33,7 +35,7 @@ use status_bar::render_status_bar;
 
 /// Shared lighter accent-gray structural divider color used across the workbench frame.
 pub(crate) fn chrome_divider(cx: &App) -> gpui_kit::Hsla {
-    if cx.theme().mode.is_dark() {
+    if crate::active_app_theme(cx) == crate::AppTheme::Dark {
         gpui_kit::rgba(0x3a3e46ff).into()
     } else {
         cx.theme().border
@@ -45,6 +47,7 @@ pub enum ActivePage {
     Search,
     Dictionaries,
     Anki,
+    Stats,
     Extensions,
     Settings,
     Extension(String),
@@ -62,6 +65,7 @@ struct RegisteredExtension {
 pub struct AppShell {
     ycd: SharedYomichan,
     drafts_db: PendingNotesDb,
+    ui_settings: SharedUiSettings,
     ipc_addr: String,
     active_page: ActivePage,
     pub(super) sidebar_visible: bool,
@@ -77,6 +81,7 @@ pub struct AppShell {
     search_view: Entity<SearchView>,
     dictionaries_view: Entity<DictionariesView>,
     anki_view: Entity<AnkiView>,
+    stats_view: Entity<StatsView>,
     extensions_view: Entity<ExtensionsView>,
     settings_view: Entity<SettingsView>,
     extensions: Vec<RegisteredExtension>,
@@ -109,6 +114,13 @@ impl AppShell {
         if cx.try_global::<SharedRecentLookups>().is_none() {
             cx.set_global(SharedRecentLookups::open(default_recent_lookups_path()));
         }
+        if cx.try_global::<SharedStats>().is_none() {
+            if let Ok(stats) = SharedStats::open(default_stats_path())
+                .or_else(|_| SharedStats::in_memory())
+            {
+                cx.set_global(stats);
+            }
+        }
         let ext_mgr = cx
             .try_global::<SharedExtensionsManager>()
             .cloned()
@@ -124,6 +136,9 @@ impl AppShell {
         let anki_view = cx.new(|cx| {
             AnkiView::new(ycd.clone(), drafts_db.clone(), window, cx)
                 .with_ui_settings(ui_settings.clone())
+        });
+        let stats_view = cx.new(|cx| {
+            StatsView::new(ycd.clone(), drafts_db.clone(), ui_settings.clone(), window, cx)
         });
         let extensions_view =
             cx.new(|cx| ExtensionsView::new(ext_mgr.clone(), ipc_addr.clone(), cx));
@@ -163,6 +178,13 @@ impl AppShell {
                 SearchViewEvent::ProfileChanged => {
                     this.sync_all_views_for_profile(window, cx);
                 }
+                SearchViewEvent::OpenStats => {
+                    this.select_page(ActivePage::Stats, cx);
+                }
+                SearchViewEvent::OpenStatsDay(day) => {
+                    this.select_page(ActivePage::Stats, cx);
+                    this.stats_view.update(cx, |v, cx| v.open_day(day.clone(), cx));
+                }
             });
 
         let anki_sub = cx.subscribe(&anki_view, |this, _, ev, cx| match ev {
@@ -184,6 +206,17 @@ impl AppShell {
                 cx.notify();
             }
         });
+
+        let stats_sub =
+            cx.subscribe_in(&stats_view, window, |this, _, ev, window, cx| match ev {
+                StatsViewEvent::OpenSearch(term) => {
+                    this.open_search_query(term.clone(), window, cx);
+                }
+                StatsViewEvent::SettingsChanged => {
+                    this.search_view.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }
+            });
 
         let shell_weak = cx.entity().downgrade();
         let shell_weak_drafts = shell_weak.clone();
@@ -224,6 +257,7 @@ impl AppShell {
         let mut shell = Self {
             ycd,
             drafts_db,
+            ui_settings,
             ipc_addr,
             active_page: ActivePage::Search,
             sidebar_visible: true,
@@ -239,11 +273,19 @@ impl AppShell {
             search_view,
             dictionaries_view,
             anki_view,
+            stats_view,
             extensions_view,
             settings_view,
             extensions: registered,
             extension_index,
-            _subscriptions: vec![dicts_sub, settings_sub, search_sub, anki_sub, extensions_sub],
+            _subscriptions: vec![
+                dicts_sub,
+                settings_sub,
+                search_sub,
+                anki_sub,
+                extensions_sub,
+                stats_sub,
+            ],
         };
         shell.refresh_sidebar_counts();
         shell
@@ -353,6 +395,7 @@ impl AppShell {
     /// Refreshes header UI action slots after an extension registers or unregisters actions.
     pub fn notify_ui_actions_changed(&mut self, cx: &mut Context<Self>) {
         self.search_view.update(cx, |_, cx| cx.notify());
+        self.stats_view.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -369,24 +412,32 @@ impl AppShell {
         });
         self.anki_view
             .update(cx, |v, cx| v.reload_for_profile(window, cx));
+        self.stats_view.update(cx, |v, cx| v.sync_profile(cx));
         self.settings_view.update(cx, |v, cx| {
             v.sync_from_options();
             cx.notify();
         });
         if let Some(cache) = cx.try_global::<SharedAnkiTermCache>().cloned() {
             let ycd = self.ycd.clone();
+            let include_knowledge = self.ui_settings.stats().is_anki_knowledge_active();
             cx.spawn(move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 let mut cx = cx.clone();
                 async move {
                     let synced = cx
                         .background_executor()
-                        .spawn(async move { cache.sync_active_profile_blocking(&ycd) })
+                        .spawn(async move {
+                            cache.sync_active_profile_with_knowledge_blocking(
+                                &ycd,
+                                include_knowledge,
+                            )
+                        })
                         .await
                         .unwrap_or(false);
                     if synced {
                         let _ = this.update(&mut cx, |this, cx| {
                             this.search_view
                                 .update(cx, |v, cx| v.sync_results_view_caches(cx));
+                            this.stats_view.update(cx, |v, cx| v.reload(cx));
                         });
                     }
                 }
@@ -427,6 +478,11 @@ impl AppShell {
                     v.on_page_opened(cx);
                 });
             }
+            ActivePage::Stats => {
+                self.stats_view.update(cx, |v, cx| {
+                    v.reload(cx);
+                });
+            }
             ActivePage::Extensions => {
                 self.extensions_view.update(cx, |v, cx| v.reload(cx));
                 self.refresh_sidebar_counts();
@@ -464,6 +520,7 @@ impl Render for AppShell {
             ActivePage::Search => self.search_view.clone().into_any_element(),
             ActivePage::Dictionaries => self.dictionaries_view.clone().into_any_element(),
             ActivePage::Anki => self.anki_view.clone().into_any_element(),
+            ActivePage::Stats => self.stats_view.clone().into_any_element(),
             ActivePage::Extensions => self.extensions_view.clone().into_any_element(),
             ActivePage::Settings => self.settings_view.clone().into_any_element(),
             ActivePage::Extension(id) => {
@@ -513,10 +570,14 @@ impl Render for AppShell {
                         cx.stop_propagation();
                     }
                     "4" => {
-                        this.select_page(ActivePage::Extensions, cx);
+                        this.select_page(ActivePage::Stats, cx);
                         cx.stop_propagation();
                     }
                     "5" => {
+                        this.select_page(ActivePage::Extensions, cx);
+                        cx.stop_propagation();
+                    }
+                    "6" => {
                         this.select_page(ActivePage::Settings, cx);
                         cx.stop_propagation();
                     }

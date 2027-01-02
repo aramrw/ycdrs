@@ -53,7 +53,17 @@ impl AnkiView {
         let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
         let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
         let session_mined = cx.try_global::<SharedSessionMinedTerms>().cloned();
+        let stats = cx.try_global::<crate::stats::SharedStats>().cloned();
+        let track_mining = self
+            .ui_settings
+            .as_ref()
+            .or_else(|| cx.try_global::<crate::ui_config::SharedUiSettings>())
+            .is_none_or(|s| s.stats().is_mining_tracking_active());
         let cache_scope = active_anki_cache_scope(&self.ycd);
+        let deck_name = cache_scope
+            .as_ref()
+            .map(|s| s.deck.clone())
+            .unwrap_or_default();
         self.busy = true;
         cx.notify();
 
@@ -142,6 +152,22 @@ impl AnkiView {
                         };
                         for term in &pushed_terms {
                             session.record(&target_profile, term, kind);
+                        }
+                    }
+                    if track_mining {
+                        if let Some(stats) = &stats {
+                            for term in &pushed_terms {
+                                stats.record_mine(crate::stats::MineEventInput {
+                                    ts: crate::stats::unix_now_secs(),
+                                    profile: target_profile.clone(),
+                                    term: term.clone(),
+                                    reading: String::new(),
+                                    action: crate::stats::MineAction::DraftPush,
+                                    source: crate::stats::LookupSource::Search,
+                                    deck: deck_name.clone(),
+                                    freq_rank: None,
+                                });
+                            }
                         }
                     }
 
@@ -241,7 +267,17 @@ impl AnkiView {
         let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
         let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
         let session_mined = cx.try_global::<SharedSessionMinedTerms>().cloned();
+        let stats = cx.try_global::<crate::stats::SharedStats>().cloned();
+        let track_mining = self
+            .ui_settings
+            .as_ref()
+            .or_else(|| cx.try_global::<crate::ui_config::SharedUiSettings>())
+            .is_none_or(|s| s.stats().is_mining_tracking_active());
         let cache_scope = active_anki_cache_scope(&self.ycd);
+        let deck_name = cache_scope
+            .as_ref()
+            .map(|s| s.deck.clone())
+            .unwrap_or_default();
         self.busy = true;
         cx.notify();
 
@@ -283,6 +319,20 @@ impl AnkiView {
                     }
                     if let Some(session) = &session_mined {
                         session.record(&target_profile, &target_bg.term, SessionMineKind::AnkiAdd);
+                    }
+                    if track_mining {
+                        if let Some(stats) = &stats {
+                            stats.record_mine(crate::stats::MineEventInput {
+                                ts: crate::stats::unix_now_secs(),
+                                profile: target_profile.clone(),
+                                term: target_bg.term.clone(),
+                                reading: String::new(),
+                                action: crate::stats::MineAction::AnkiOverwrite,
+                                source: crate::stats::LookupSource::Search,
+                                deck: deck_name.clone(),
+                                freq_rank: crate::stats::best_freq_rank_from_entry(&entry),
+                            });
+                        }
                     }
                     Ok::<(), anyhow::Error>(())
                 })
@@ -341,6 +391,25 @@ impl AnkiView {
         if let Some((profile, term)) = deleted_meta {
             if let Some(session) = cx.try_global::<SharedSessionMinedTerms>() {
                 session.decrement_draft(&profile, &term);
+            }
+            let track_mining = self
+                .ui_settings
+                .as_ref()
+                .or_else(|| cx.try_global::<crate::ui_config::SharedUiSettings>())
+                .is_none_or(|s| s.stats().is_mining_tracking_active());
+            if track_mining {
+                if let Some(stats) = cx.try_global::<crate::stats::SharedStats>() {
+                    stats.record_mine(crate::stats::MineEventInput {
+                        ts: crate::stats::unix_now_secs(),
+                        profile,
+                        term,
+                        reading: String::new(),
+                        action: crate::stats::MineAction::DraftDelete,
+                        source: crate::stats::LookupSource::Search,
+                        deck: String::new(),
+                        freq_rank: None,
+                    });
+                }
             }
         }
         if let Some(tracker) = cx.try_global::<SharedLastMinedTarget>() {

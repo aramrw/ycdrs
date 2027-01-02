@@ -12,6 +12,7 @@ description = "Thin GPUI helper kit for ycdrs extensions (popup bounds, HoverTex
 gpui-kit.workspace = true
 ycdrs-ipc.workspace = true
 parking_lot.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -185,3 +185,100 @@ fn session_mined_terms_accumulates_and_handles_draft_deletions() {
         .expect("matches second headword case-insensitively");
     assert_eq!(matched.total_count(), 1);
 }
+
+#[test]
+fn migrates_legacy_table_and_preserves_knowledge_without_downgrade() {
+    use super::{CachedKnowledgeState, CachedTermMeta};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "yomichan_anki_cache_knowledge_test_{}.db",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+
+    // Create a legacy 4-column table before opening with SharedAnkiTermCache.
+    {
+        let conn = rusqlite::Connection::open(&tmp).expect("create legacy db");
+        conn.execute(
+            "CREATE TABLE anki_term_cache (
+                profile TEXT NOT NULL,
+                deck TEXT NOT NULL,
+                term_field TEXT NOT NULL,
+                term TEXT NOT NULL,
+                PRIMARY KEY (profile, deck, term_field, term)
+            )",
+            [],
+        )
+        .expect("legacy table");
+        conn.execute(
+            "INSERT INTO anki_term_cache (profile, deck, term_field, term)
+             VALUES ('Default', 'Mining', 'Word', '古い')",
+            [],
+        )
+        .expect("legacy row");
+    }
+
+    let scope = AnkiCacheScope::new("Default", "Mining", "Word");
+    {
+        let cache = SharedAnkiTermCache::open(&tmp).expect("migrate legacy db");
+        assert!(cache.terms_for_scope(&scope).contains("古い"));
+        assert_eq!(
+            cache.term_meta_for_scope(&scope, "古い"),
+            Some(CachedTermMeta {
+                state: CachedKnowledgeState::Unknown,
+                interval_days: 0,
+            })
+        );
+
+        cache
+            .replace_scope_knowledge(
+                scope.clone(),
+                vec![(
+                    "食べる".to_string(),
+                    CachedTermMeta {
+                        state: CachedKnowledgeState::Mature,
+                        interval_days: 45,
+                    },
+                )],
+            )
+            .expect("replace knowledge");
+
+        // Optimistic insert must NOT downgrade an existing Mature term.
+        cache.insert_term(&scope, "食べる");
+        assert_eq!(
+            cache.term_meta_for_scope(&scope, "食べる"),
+            Some(CachedTermMeta {
+                state: CachedKnowledgeState::Mature,
+                interval_days: 45,
+            })
+        );
+
+        // New term gets optimistic New state.
+        cache.insert_term(&scope, "飲む");
+        assert_eq!(
+            cache.term_meta_for_scope(&scope, "飲む"),
+            Some(CachedTermMeta {
+                state: CachedKnowledgeState::New,
+                interval_days: 0,
+            })
+        );
+    }
+
+    let reopened = SharedAnkiTermCache::open(&tmp).expect("reopen migrated db");
+    assert_eq!(
+        reopened.term_meta_for_scope(&scope, "食べる"),
+        Some(CachedTermMeta {
+            state: CachedKnowledgeState::Mature,
+            interval_days: 45,
+        })
+    );
+    assert_eq!(
+        reopened.term_meta_for_scope(&scope, "飲む"),
+        Some(CachedTermMeta {
+            state: CachedKnowledgeState::New,
+            interval_days: 0,
+        })
+    );
+
+    let _ = fs::remove_file(&tmp);
+}

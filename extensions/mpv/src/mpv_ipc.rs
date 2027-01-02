@@ -55,6 +55,7 @@ pub struct MpvState {
     pub sub_end: Option<f64>,
     pub sub_delay: f64,
     pub time_pos: Option<f64>,
+    pub duration: Option<f64>,
     pub active_sub_track: Option<SubtitleTrackInfo>,
     pub paused: bool,
     pub window_minimized: bool,
@@ -74,6 +75,7 @@ pub enum MpvEvent {
     SubEnd(Option<f64>),
     SubDelay(f64),
     TimePos(Option<f64>),
+    Duration(Option<f64>),
     ActiveSubTrack(Option<SubtitleTrackInfo>),
     Paused(bool),
     WindowMinimized(bool),
@@ -121,6 +123,7 @@ impl MpvState {
                     || self.window_focused.is_some()
                     || self.sub_delay != 0.0
                     || self.time_pos.is_some()
+                    || self.duration.is_some()
                     || self.active_sub_track.is_some()
                     || self.sub_start.is_some()
                     || self.sub_end.is_some()
@@ -134,6 +137,7 @@ impl MpvState {
                     self.sub_end = None;
                     self.sub_delay = 0.0;
                     self.time_pos = None;
+                    self.duration = None;
                     self.active_sub_track = None;
                     self.window_minimized = false;
                     self.window_focused = None;
@@ -167,6 +171,9 @@ impl MpvState {
             }
             MpvEvent::TimePos(pos) => {
                 self.time_pos = *pos;
+            }
+            MpvEvent::Duration(dur) => {
+                self.duration = *dur;
             }
             MpvEvent::ActiveSubTrack(track) => {
                 if self.active_sub_track != *track {
@@ -351,6 +358,10 @@ fn parse_mpv_message(line: &str) -> ParsedMpvLine {
         "working-directory" => Some(MpvEvent::WorkingDirectory(
             data.and_then(|d| d.as_str()).map(ToOwned::to_owned),
         )),
+        "duration" => Some(MpvEvent::Duration(
+            data.and_then(|d| d.as_f64())
+                .filter(|v| v.is_finite() && *v > 0.0),
+        )),
         _ => None,
     };
 
@@ -525,6 +536,7 @@ fn handle_connected_stream(
         r#"{"command":["observe_property",10,"track-list"]}"#,
         r#"{"command":["observe_property",11,"working-directory"]}"#,
         r#"{"command":["observe_property",12,"focused"]}"#,
+        r#"{"command":["observe_property",13,"duration"]}"#,
     ];
     for line in observe_cmds {
         writer.write_all(line.as_bytes())?;
@@ -650,6 +662,12 @@ mod tests {
                 r#"{"event":"property-change","id":9,"name":"time-pos","data":45.678}"#
             ),
             Some(MpvEvent::TimePos(Some(45.678)))
+        );
+        assert_eq!(
+            parse_mpv_line(
+                r#"{"event":"property-change","id":13,"name":"duration","data":1420.5}"#
+            ),
+            Some(MpvEvent::Duration(Some(1420.5)))
         );
         assert_eq!(
             parse_mpv_line(

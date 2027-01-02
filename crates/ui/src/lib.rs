@@ -5,7 +5,7 @@
 
 pub use ycdrs_core::{FastHashMap, FastHashSet};
 
-pub use ycdrs_core::{anki_cache, drafts, history, service, settings_backup, ui_config};
+pub use ycdrs_core::{anki_cache, drafts, history, service, settings_backup, stats, ui_config};
 pub use ycdrs_ext_ui::{anki_term_search, hover_text, scan_text};
 
 pub mod anki_view;
@@ -22,6 +22,7 @@ pub mod popup_view;
 pub mod search_view;
 pub mod settings_view;
 pub mod shell;
+pub mod stats_view;
 pub mod term_audio;
 pub mod toast;
 pub mod ui_actions;
@@ -46,23 +47,32 @@ pub use popup_view::{
 pub use search_view::{SearchView, SearchViewEvent};
 pub use settings_view::{SettingsView, SettingsViewEvent};
 pub use shell::AppShell;
+pub use stats_view::{StatsView, StatsViewEvent};
 pub use ui_actions::{SharedUiActionRegistry, format_definition_hint, resolve_icon_name};
 pub use ycdrs_core::{
-    AnkiCacheScope, DEFAULT_EXPORT_FILENAME, DictGroup, DraftMediaKind, DraftNote, DraftRevision,
-    DraftRevisionReason, HoverPopupMode, HoverScanTrigger, LastMinedTarget, LookupOutcome,
-    MAX_RECENT_PER_PROFILE, PendingNotesDb, ProfileStatsSnapshot, RecentLookupItem,
-    ResolvedPopupSurface, SETTINGS_BACKUP_SCHEMA_VERSION, SessionMineKind, SessionTermActivity,
-    SettingsBackup, SharedAnkiTermCache, SharedLastMinedTarget, SharedRecentLookups,
-    SharedSessionMinedTerms, SharedUiSettings, SharedYomichan, StoredMedia, UiSettings,
-    active_anki_cache_scope, capture_settings_backup, default_anki_cache_path, default_data_dir, default_db_path, default_drafts_path,
-    default_extensions_dir, default_recent_lookups_path, default_ui_settings_path,
-    export_settings_to_path, format_relative_time, import_settings_from_path, lookup_at_byte_offset,
-    lookup_text, slice_from_byte_offset, snap_byte_offset_to_word_start,
+    AnkiCacheScope, AppTheme, CachedKnowledgeState, CachedTermMeta, CustomEventInput,
+    DEFAULT_EXPORT_FILENAME, DayBucket, DayEntryKind, DayInspectorEntry, DayInspectorSnapshot,
+    DictGroup, DifficultyBand, DraftMediaKind, DraftNote, DraftRevision, DraftRevisionReason,
+    EXT_EVENT_DURATION_SEC, EXT_EVENT_SUBJECT_LOOKUP, EXT_EVENT_SUBJECT_MINE, ExtensionStatsGroup,
+    ExtensionSubjectStats, FrequencyBandCount, FullStatsSnapshot, HeatmapCell, HeatmapMetric,
+    HomeStatsSummary, HoverPopupMode, HoverScanTrigger, LOOKUP_COOLDOWN_SECS, LastMinedTarget,
+    LookupEventInput, LookupOutcome, LookupSource, MAX_RECENT_PER_PROFILE, MatureLookupItem,
+    MineAction, MineEventInput, PendingNotesDb, RecentLookupItem, ResolvedPopupSurface,
+    SETTINGS_BACKUP_SCHEMA_VERSION, SessionMineKind, SessionTermActivity, SettingsBackup,
+    SharedAnkiTermCache, SharedLastMinedTarget, SharedRecentLookups, SharedSessionMinedTerms,
+    SharedStats, SharedUiSettings, SharedYomichan, SourceBreakdownCount, StatsRange, StatsSettings,
+    StoredMedia, UiSettings, UnminedRepeatItem, active_anki_cache_scope, best_freq_rank_from_entry,
+    capture_settings_backup, default_anki_cache_path, default_data_dir, default_db_path,
+    default_drafts_path, default_extensions_dir, default_recent_lookups_path, default_stats_path,
+    default_ui_settings_path, export_settings_to_path, format_relative_time,
+    import_settings_from_path, lookup_at_byte_offset, lookup_event_from_outcome, lookup_text,
+    slice_from_byte_offset, snap_byte_offset_to_word_start, unix_now_secs,
 };
 pub use ycdrs_ext_ui::{
     ActiveScanHighlight, AnkiNoteMatch, AnkiNoteSearchFn, AnkiTermInputStyle, AnkiTermSearchEvent,
     AnkiTermSearchInput, HoverText, OnScanHover, ScanHoverHit, ScanText, activate_app,
-    apply_sharp_theme, char_range_at, ipc_anki_search_fn,
+    active_app_theme, apply_app_theme, apply_saved_app_theme, apply_sharp_theme, char_range_at,
+    ipc_anki_search_fn,
 };
 
 /// Builds an [`AnkiNoteSearchFn`] backed directly by a local [`SharedYomichan`] instance.

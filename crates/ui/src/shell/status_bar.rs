@@ -2,11 +2,13 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled,
     assets::IconName,
-    component::{ActiveTheme, Icon, Sizable, ThemeMode, h_flex},
+    component::{ActiveTheme, Icon, Sizable, h_flex},
     div, px,
 };
 
 use crate::anki_cache::SharedSessionMinedTerms;
+use crate::stats::SharedStats;
+use crate::ui_config::SharedUiSettings;
 
 use super::{ActivePage, AppShell, chrome_divider};
 
@@ -65,7 +67,8 @@ pub fn render_status_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
     let muted = cx.theme().muted_foreground;
     let fg = cx.theme().foreground;
     let hover_bg = cx.theme().muted;
-    let is_dark = cx.theme().mode.is_dark();
+    let active_theme = crate::active_app_theme(cx);
+    let is_dark = active_theme.is_dark();
 
     let port = shell
         .ipc_addr
@@ -103,10 +106,22 @@ pub fn render_status_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
         shell.cached_active_profile
     );
 
-    let mined_today = cx
-        .try_global::<SharedSessionMinedTerms>()
-        .map(|s| s.total_mined_for_profile(&shell.cached_active_profile))
-        .unwrap_or(0);
+    let stats_enabled = cx
+        .try_global::<SharedUiSettings>()
+        .is_none_or(|s| s.stats().enabled);
+    let mined_today: u32 = if stats_enabled {
+        cx.try_global::<SharedStats>()
+            .map(|s| s.mined_today_for_profile(&shell.cached_active_profile))
+            .unwrap_or_else(|| {
+                cx.try_global::<SharedSessionMinedTerms>()
+                    .map(|s| s.total_mined_for_profile(&shell.cached_active_profile) as u32)
+                    .unwrap_or(0)
+            })
+    } else {
+        cx.try_global::<SharedSessionMinedTerms>()
+            .map(|s| s.total_mined_for_profile(&shell.cached_active_profile) as u32)
+            .unwrap_or(0)
+    };
     let mined_label = format!("{mined_today} mined today");
 
     let right = h_flex()
@@ -152,13 +167,13 @@ pub fn render_status_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
             cx,
         ))
         .child(status_divider(cx))
-        .child(
-            div()
-                .px_1p5()
-                .text_xs()
-                .text_color(muted)
-                .child(mined_label),
-        )
+        .child(status_segment(
+            "sb-mined-today",
+            None,
+            mined_label,
+            |this, _, cx| this.select_page(ActivePage::Stats, cx),
+            cx,
+        ))
         .child(status_divider(cx))
         .child(status_segment(
             "sb-sidebar-toggle",
@@ -181,20 +196,19 @@ pub fn render_status_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                 .hover(move |s| s.bg(hover_bg).text_color(fg))
                 .child(
                     Icon::new(if is_dark {
-                        IconName::Sun
-                    } else {
                         IconName::Moon
+                    } else {
+                        IconName::Sun
                     })
                     .xsmall(),
                 )
-                .child(if is_dark { "Light" } else { "Dark" })
+                .child(active_theme.label())
                 .on_click(|_, _, cx| {
-                    let next = if cx.theme().mode.is_dark() {
-                        ThemeMode::Light
-                    } else {
-                        ThemeMode::Dark
-                    };
-                    crate::apply_sharp_theme(next, cx);
+                    let next = crate::active_app_theme(cx).next();
+                    if let Some(settings) = cx.try_global::<SharedUiSettings>() {
+                        settings.set_theme(next);
+                    }
+                    crate::apply_app_theme(next, cx);
                 }),
         );
 

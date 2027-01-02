@@ -6,18 +6,19 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants as _},
         h_flex,
-        tag::Tag,
         v_flex,
     },
     div, px, rgba,
 };
 
-use crate::anki_cache::{SharedAnkiTermCache, SharedSessionMinedTerms, active_anki_cache_scope};
+use crate::anki_cache::{SharedAnkiTermCache, active_anki_cache_scope};
 use crate::drafts::{PendingNotesDb, format_relative_time};
-use crate::history::{ProfileStatsSnapshot, RecentLookupItem, SharedRecentLookups};
+use crate::history::{RecentLookupItem, SharedRecentLookups};
 use crate::shell::chrome_divider;
+use crate::stats::{HeatmapMetric, HomeStatsSummary, LookupSource, SharedStats};
+use crate::ui_config::SharedUiSettings;
 
-use super::SearchView;
+use super::{SearchView, SearchViewEvent};
 
 fn truncate_display(raw: &str, max_chars: usize) -> String {
     let mut chars = raw.chars();
@@ -82,6 +83,7 @@ fn render_clipboard_banner(view: &SearchView, cx: &mut Context<SearchView>) -> O
                     .xsmall()
                     .label("Inspect (Enter)")
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pending_lookup_source = LookupSource::Clipboard;
                         this.search_immediately(text_for_click.clone(), window, cx);
                     })),
             )
@@ -157,7 +159,6 @@ fn render_recent_card(
                 .truncate()
                 .child(item.term.clone()),
         );
-    // Only show reading when it differs from the headword (ignore legacy POS subtitles).
     let reading_trimmed = item.reading.trim();
     if !reading_trimmed.is_empty() && reading_trimmed != item.term.trim() {
         top_left = top_left.child(
@@ -213,19 +214,24 @@ fn render_recent_card(
 }
 
 fn render_kpi_card(
+    id: &'static str,
     label: &'static str,
     value: String,
+    subtitle: Option<String>,
     border_tint: gpui_kit::Rgba,
     bg_tint: gpui_kit::Rgba,
     value_color: gpui_kit::Rgba,
     muted: gpui_kit::Hsla,
+    clickable: bool,
+    cx: &mut Context<SearchView>,
 ) -> AnyElement {
-    v_flex()
+    let mut card = v_flex()
+        .id(id)
         .flex_1()
         .min_w(px(0.0))
         .px_3()
         .py_2p5()
-        .gap_1()
+        .gap_0p5()
         .border_1()
         .border_color(border_tint)
         .bg(bg_tint)
@@ -236,47 +242,123 @@ fn render_kpi_card(
                 .font_weight(gpui_kit::FontWeight::BOLD)
                 .text_color(value_color)
                 .child(value),
-        )
-        .into_any_element()
+        );
+    if let Some(sub) = subtitle {
+        card = card.child(div().text_size(px(10.0)).text_color(muted).truncate().child(sub));
+    }
+    if clickable {
+        card = card.cursor_pointer().on_click(cx.listener(|_, _, _, cx| {
+            cx.emit(SearchViewEvent::OpenStats);
+        }));
+    }
+    card.into_any_element()
 }
 
 fn render_weekly_chart(
-    stats: &ProfileStatsSnapshot,
+    summary: &HomeStatsSummary,
     border: gpui_kit::Hsla,
     secondary: gpui_kit::Hsla,
     fg: gpui_kit::Hsla,
     muted: gpui_kit::Hsla,
 ) -> AnyElement {
-    let max_val = stats
-        .weekly_activity
+    let max_val = summary
+        .weekly_days
         .iter()
-        .map(|(_, v)| *v)
+        .map(|d| d.lookups.max(d.mined))
         .max()
         .unwrap_or(1)
         .max(1) as f32;
-    const MAX_BAR_H: f32 = 96.0;
+    const MAX_BAR_H: f32 = 88.0;
 
-    let mut cols = h_flex().w_full().items_end().justify_between().gap_2p5().pt_2();
-    for &(day, count) in &stats.weekly_activity {
-        let bar_h = ((count as f32 / max_val) * MAX_BAR_H).max(8.0);
+    let mut cols = h_flex()
+        .w_full()
+        .items_end()
+        .justify_between()
+        .gap_2p5()
+        .pt_2();
+    for (idx, day) in summary.weekly_days.iter().enumerate() {
+        let lookup_h = if day.lookups == 0 {
+            3.0
+        } else {
+            ((day.lookups as f32 / max_val) * MAX_BAR_H).max(6.0)
+        };
+        let mined_h = if day.mined == 0 {
+            3.0
+        } else {
+            ((day.mined as f32 / max_val) * MAX_BAR_H).max(6.0)
+        };
+        let tip = format!(
+            "{} · {} — {} lookups ({} unique) · {} mined",
+            day.short_label, day.date_iso, day.lookups, day.unique_lookups, day.mined
+        );
         cols = cols.child(
             v_flex()
+                .id(("home-week-col", idx))
                 .flex_1()
                 .min_w(px(0.0))
                 .items_center()
-                .gap_1p5()
-                .child(div().text_xs().text_color(muted).child(count.to_string()))
+                .gap_1()
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
                 .child(
                     div()
-                        .w_full()
-                        .h(px(bar_h))
-                        .bg(rgba(0x1f3a4bff))
-                        .border_1()
-                        .border_color(rgba(0x2f5a73ff)),
+                        .text_size(px(10.0))
+                        .text_color(muted)
+                        .child(day.lookups.to_string()),
                 )
-                .child(div().text_xs().text_color(muted).child(day)),
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(MAX_BAR_H))
+                        .items_end()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .max_w(px(16.0))
+                                .h(px(lookup_h))
+                                .bg(rgba(0x1f3a4bff))
+                                .border_1()
+                                .border_color(rgba(0x3b82f6aa)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .max_w(px(12.0))
+                                .h(px(mined_h))
+                                .bg(rgba(0x78350fff))
+                                .border_1()
+                                .border_color(rgba(0xf59e0baa)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(day.short_label.clone()),
+                ),
         );
     }
+
+    let legend = h_flex()
+        .items_center()
+        .gap_3()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(div().size(px(7.0)).bg(rgba(0x3b82f6cc)))
+                .child(div().text_size(px(10.0)).text_color(muted).child("Lookups")),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(div().size(px(7.0)).bg(rgba(0xf59e0bcc)))
+                .child(div().text_size(px(10.0)).text_color(muted).child("Mined")),
+        );
 
     v_flex()
         .w_full()
@@ -286,32 +368,51 @@ fn render_weekly_chart(
         .border_color(border)
         .bg(secondary)
         .child(
-            div()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .child("Weekly Lookup Activity"),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child("Last 7 Days"),
+                )
+                .child(legend),
         )
         .child(cols)
         .into_any_element()
 }
 
-fn github_heatmap_color(level: u8) -> gpui_kit::Rgba {
-    match level {
-        0 => rgba(0x1b1f23ff),
-        1 => rgba(0x0e4429ff),
-        2 => rgba(0x006d32ff),
-        3 => rgba(0x26a641ff),
-        _ => rgba(0x39d353ff),
+pub(crate) fn heatmap_color(level: u8, metric: HeatmapMetric) -> gpui_kit::Rgba {
+    match metric {
+        HeatmapMetric::Activity => match level {
+            0 => rgba(0x1b1f23ff),
+            1 => rgba(0x0e4429ff),
+            2 => rgba(0x006d32ff),
+            3 => rgba(0x26a641ff),
+            _ => rgba(0x39d353ff),
+        },
+        HeatmapMetric::Mined => match level {
+            0 => rgba(0x1b1f23ff),
+            1 => rgba(0x4a2c0aff),
+            2 => rgba(0x78350fff),
+            3 => rgba(0xd97706ff),
+            _ => rgba(0xfbbf24ff),
+        },
     }
 }
 
 fn render_heatmap_card(
-    stats: &ProfileStatsSnapshot,
+    summary: &HomeStatsSummary,
+    metric: HeatmapMetric,
+    allow_day_click: bool,
     border: gpui_kit::Hsla,
     secondary: gpui_kit::Hsla,
     fg: gpui_kit::Hsla,
     muted: gpui_kit::Hsla,
+    cx: &mut Context<SearchView>,
 ) -> AnyElement {
     let day_labels = ["Mon", "", "Wed", "", "Fri", "", ""];
     let mut label_col = v_flex().gap(px(3.0)).pr_1p5();
@@ -328,15 +429,36 @@ fn render_heatmap_card(
     }
 
     let mut weeks_row = h_flex().gap(px(3.0)).items_start();
-    for week in &stats.heatmap_weeks {
+    for (w_idx, week) in summary.heatmap_weeks.iter().enumerate() {
         let mut col = v_flex().gap(px(3.0));
-        for &level in week {
-            col = col.child(
-                div()
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .bg(github_heatmap_color(level)),
+        for (d_idx, cell_opt) in week.iter().enumerate() {
+            let Some(cell) = cell_opt else {
+                col = col.child(div().w(px(10.0)).h(px(10.0)));
+                continue;
+            };
+            let level = match metric {
+                HeatmapMetric::Activity => cell.activity_level,
+                HeatmapMetric::Mined => cell.mined_level,
+            };
+            let tip = format!(
+                "{} · {} lookups · {} mined",
+                cell.date_iso, cell.lookups, cell.mined
             );
+            let mut sq = div()
+                .id(("home-hm", w_idx * 7 + d_idx))
+                .w(px(10.0))
+                .h(px(10.0))
+                .bg(heatmap_color(level, metric))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                });
+            if allow_day_click {
+                let date_iso = cell.date_iso.clone();
+                sq = sq.cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SearchViewEvent::OpenStatsDay(date_iso.clone()));
+                }));
+            }
+            col = col.child(sq);
         }
         weeks_row = weeks_row.child(col);
     }
@@ -355,12 +477,7 @@ fn render_heatmap_card(
                 .child("Less"),
         );
     for level in 0..=4u8 {
-        legend = legend.child(
-            div()
-                .w(px(9.0))
-                .h(px(9.0))
-                .bg(github_heatmap_color(level)),
-        );
+        legend = legend.child(div().w(px(9.0)).h(px(9.0)).bg(heatmap_color(level, metric)));
     }
     legend = legend.child(
         div()
@@ -369,6 +486,31 @@ fn render_heatmap_card(
             .pl_1()
             .child("More"),
     );
+
+    let act_btn = {
+        let mut b = Button::new("home-hm-activity").xsmall().label("Activity");
+        b = if metric == HeatmapMetric::Activity {
+            b.primary()
+        } else {
+            b.ghost()
+        };
+        b.on_click(cx.listener(|this, _, _, cx| {
+            this.heatmap_metric = HeatmapMetric::Activity;
+            cx.notify();
+        }))
+    };
+    let mined_btn = {
+        let mut b = Button::new("home-hm-mined").xsmall().label("Mined");
+        b = if metric == HeatmapMetric::Mined {
+            b.primary()
+        } else {
+            b.ghost()
+        };
+        b.on_click(cx.listener(|this, _, _, cx| {
+            this.heatmap_metric = HeatmapMetric::Mined;
+            cx.notify();
+        }))
+    };
 
     v_flex()
         .w_full()
@@ -382,38 +524,40 @@ fn render_heatmap_card(
                 .w_full()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .child("Activity Heatmap"),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child("Activity Heatmap"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("{} weeks", summary.heatmap_weeks.len())),
+                        ),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("Last {} weeks", stats.heatmap_weeks.len())),
-                ),
+                .child(h_flex().items_center().gap_1().child(act_btn).child(mined_btn)),
         )
         .child(
             div()
                 .id("heatmap-scroll")
                 .w_full()
                 .overflow_x_scroll()
-                .child(
-                    h_flex()
-                        .items_start()
-                        .child(label_col)
-                        .child(weeks_row),
-                ),
+                .child(h_flex().items_start().child(label_col).child(weeks_row)),
         )
         .child(legend)
         .into_any_element()
 }
 
-/// Renders the 2-column empty Search home dashboard (Clipboard banner, profile-scoped
-/// Recent Lookups on the left, and Stats & Analytics preview charts on the right).
+/// Renders the empty Search home dashboard: Recent Lookups on the left, and (when enabled in
+/// Statistics Settings) real `stats.db` summary KPIs, 7-day bar chart, and interactive heatmap.
 pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) -> AnyElement {
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
@@ -422,19 +566,18 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
     let secondary = cx.theme().secondary;
     let active_profile = view.active_profile.clone();
 
+    let stats_cfg = view
+        .ui_settings
+        .as_ref()
+        .or_else(|| cx.try_global::<SharedUiSettings>())
+        .map(SharedUiSettings::stats)
+        .unwrap_or_default();
+    let show_stats_col = stats_cfg.enabled && stats_cfg.show_home_stats;
+
     let recent_items = cx
         .try_global::<SharedRecentLookups>()
         .map(|h| h.list_for_profile(&active_profile))
         .unwrap_or_default();
-    let real_lookups_today = cx
-        .try_global::<SharedRecentLookups>()
-        .map(|h| h.lookups_today_for_profile(&active_profile))
-        .unwrap_or(0);
-    let real_anki_today = cx
-        .try_global::<SharedSessionMinedTerms>()
-        .map(|s| s.total_mined_for_profile(&active_profile))
-        .unwrap_or(0);
-
     let anki_terms = cx.try_global::<SharedAnkiTermCache>().and_then(|cache| {
         let scope = active_anki_cache_scope(&view.ycd)?;
         Some(cache.terms_for_scope(&scope))
@@ -444,12 +587,6 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
         .as_ref()
         .or_else(|| cx.try_global::<PendingNotesDb>())
         .map(|db| db.drafted_terms_for_profile(&active_profile));
-
-    let stats = ProfileStatsSnapshot::preview_for_profile(
-        &active_profile,
-        real_lookups_today,
-        real_anki_today,
-    );
 
     // Left column: Recent Lookups (profile-scoped)
     let clear_profile = active_profile.clone();
@@ -513,48 +650,97 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
                 .text_xs()
                 .text_color(muted)
                 .child(format!(
-                    "No recent lookups in {active_profile} yet. Search a word or paste a sentence above."
+                    "No recent lookups in {active_profile} yet. Search a word or click words in a sentence above."
                 )),
         );
     } else {
         let mut grid = div().grid().grid_cols(2).w_full().gap_2();
         for (idx, item) in recent_items.iter().enumerate() {
             let key = item.term.trim().to_lowercase();
-            let in_anki = anki_terms
-                .as_ref()
-                .is_some_and(|set| set.contains(&key));
-            let in_drafts = drafted_terms
-                .as_ref()
-                .is_some_and(|set| set.contains(&key));
+            let in_anki = anki_terms.as_ref().is_some_and(|set| set.contains(&key));
+            let in_drafts = drafted_terms.as_ref().is_some_and(|set| set.contains(&key));
             grid = grid.child(render_recent_card(idx, item, in_anki, in_drafts, cx));
         }
         recent_list = recent_list.child(grid);
     }
 
-    let left_col = v_flex()
+    let mut left_col = v_flex()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
-        .pr_4()
         .pt_3()
-        .border_r_1()
-        .border_color(divider)
         .child(left_header)
         .child(recent_list);
-
-    // Right column: Stats & Analytics dashboard (Anki Deep Dive inspired KPI cards + GitHub heatmap)
-    let mut stats_header_left = h_flex().items_center().gap_2().child(
-        div()
-            .text_sm()
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(fg)
-            .child("Stats & Analytics"),
-    );
-    if stats.is_preview {
-        stats_header_left = stats_header_left.child(Tag::secondary().small().child("Preview"));
+    if show_stats_col {
+        left_col = left_col.pr_4().border_r_1().border_color(divider);
     }
 
-    let right_col = v_flex()
+    let mut container = v_flex().w_full().flex_1().min_h(px(0.0));
+    if let Some(clip) = render_clipboard_banner(view, cx) {
+        container = container.child(div().pb_2p5().child(clip));
+    }
+    container = container.child(
+        div()
+            .w_full()
+            .pb_2p5()
+            .border_b_1()
+            .border_color(divider)
+            .text_xs()
+            .text_color(muted)
+            .child("Type a word to search, paste a sentence and click any chip, or hover to inspect definitions."),
+    );
+
+    if !show_stats_col {
+        return container
+            .child(left_col)
+            .into_any_element();
+    }
+
+    // Read lock-free Home summary snapshot (refreshed via `SearchView::ensure_home_stats_fresh`).
+    let cached_summary = cx
+        .try_global::<SharedStats>()
+        .and_then(|s| s.cached_home_summary(&active_profile));
+
+    let summary = cached_summary.as_deref().cloned().unwrap_or_else(|| HomeStatsSummary {
+        profile: active_profile.clone(),
+        lookups_today: 0,
+        unique_lookups_today: 0,
+        mined_today: 0,
+        streak_days: 0,
+        unmined_repeat_count: 0,
+        weekly_days: Vec::new(),
+        heatmap_weeks: Vec::new(),
+    });
+
+    let fourth_kpi = if stats_cfg.show_unmined_repeats {
+        render_kpi_card(
+            "home-kpi-repeats",
+            "Unmined Repeats",
+            summary.unmined_repeat_count.to_string(),
+            Some("3+× · click to view".to_string()),
+            rgba(0x22c55e88),
+            rgba(0x14532d33),
+            rgba(0x86efacff),
+            muted,
+            true,
+            cx,
+        )
+    } else {
+        render_kpi_card(
+            "home-kpi-unique",
+            "Unique Today",
+            summary.unique_lookups_today.to_string(),
+            Some("distinct terms".to_string()),
+            rgba(0x22c55e88),
+            rgba(0x14532d33),
+            rgba(0x86efacff),
+            muted,
+            true,
+            cx,
+        )
+    };
+
+    let mut right_col = v_flex()
         .id("stats-analytics-scroll")
         .flex_1()
         .min_w(px(0.0))
@@ -569,17 +755,38 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(stats_header_left)
                 .child(
-                    Button::new("stats-refresh-btn")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::RefreshCw))
-                        .label("Refresh")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sync_drafts_and_recheck(cx);
-                            cx.notify();
-                        })),
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child("Stats & Activity"),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("stats-refresh-btn")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .tooltip("Refresh stats")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_drafts_and_recheck(cx);
+                                    this.trigger_home_stats_refresh(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("stats-open-full")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::ArrowRight))
+                                .label("Full Stats")
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(SearchViewEvent::OpenStats);
+                                })),
+                        ),
                 ),
         )
         .child(
@@ -587,56 +794,61 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
                 .w_full()
                 .gap_2p5()
                 .child(render_kpi_card(
+                    "home-kpi-lookups",
                     "Lookups Today",
-                    stats.lookups_today.to_string(),
+                    summary.lookups_today.to_string(),
+                    Some(format!("{} unique", summary.unique_lookups_today)),
                     rgba(0x3b82f688),
                     rgba(0x1e3a5f33),
                     rgba(0x93c5fdff),
                     muted,
+                    false,
+                    cx,
                 ))
                 .child(render_kpi_card(
-                    "Anki Cards",
-                    stats.anki_cards_today.to_string(),
+                    "home-kpi-mined",
+                    "Mined Today",
+                    summary.mined_today.to_string(),
+                    Some("persisted".to_string()),
                     rgba(0xf59e0b88),
                     rgba(0x78350f33),
                     rgba(0xfcd34dff),
                     muted,
+                    false,
+                    cx,
                 ))
                 .child(render_kpi_card(
+                    "home-kpi-streak",
                     "Streak",
-                    format!("{} days", stats.streak_days),
+                    format!("{} days", summary.streak_days),
+                    Some(active_profile.clone()),
                     rgba(0xef444488),
                     rgba(0x7f1d1d33),
                     rgba(0xfca5a5ff),
                     muted,
+                    false,
+                    cx,
                 ))
-                .child(render_kpi_card(
-                    "Retention",
-                    format!("{}%", stats.retention_pct),
-                    rgba(0x22c55e88),
-                    rgba(0x14532d33),
-                    rgba(0x86efacff),
-                    muted,
-                )),
-        )
-        .child(render_weekly_chart(&stats, border, secondary, fg, muted))
-        .child(render_heatmap_card(&stats, border, secondary, fg, muted));
+                .child(fourth_kpi),
+        );
 
-    let mut container = v_flex().w_full().flex_1().min_h(px(0.0));
-    if let Some(clip) = render_clipboard_banner(view, cx) {
-        container = container.child(div().pb_2p5().child(clip));
+    if stats_cfg.show_trend_chart && !summary.weekly_days.is_empty() {
+        right_col = right_col.child(render_weekly_chart(&summary, border, secondary, fg, muted));
     }
-    container = container
-        .child(
-            div()
-                .w_full()
-                .pb_2p5()
-                .border_b_1()
-                .border_color(divider)
-                .text_xs()
-                .text_color(muted)
-                .child("Type to search, paste a sentence, or hover a word to inspect definitions."),
-        )
+    if stats_cfg.show_heatmap && !summary.heatmap_weeks.is_empty() {
+        right_col = right_col.child(render_heatmap_card(
+            &summary,
+            view.heatmap_metric,
+            stats_cfg.show_day_inspector,
+            border,
+            secondary,
+            fg,
+            muted,
+            cx,
+        ));
+    }
+
+    container
         .child(
             h_flex()
                 .w_full()
@@ -645,7 +857,6 @@ pub fn render_home_dashboard(view: &SearchView, cx: &mut Context<SearchView>) ->
                 .items_stretch()
                 .child(left_col)
                 .child(right_col),
-        );
-
-    container.into_any_element()
+        )
+        .into_any_element()
 }

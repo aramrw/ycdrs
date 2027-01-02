@@ -24,7 +24,14 @@ impl DictionaryPopupView {
         let last_mined = cx.try_global::<SharedLastMinedTarget>().cloned();
         let anki_cache = cx.try_global::<SharedAnkiTermCache>().cloned();
         let session_mined = cx.try_global::<SharedSessionMinedTerms>().cloned();
+        let stats = cx.try_global::<crate::stats::SharedStats>().cloned();
+        let track_mining = self.ui_settings.stats().is_mining_tracking_active();
         let cache_scope = active_anki_cache_scope(&self.ycd);
+        let deck_name = cache_scope
+            .as_ref()
+            .map(|s| s.deck.clone())
+            .unwrap_or_default();
+        let freq_rank = crate::stats::best_freq_rank_from_entry(&entry);
         let profile = self.ycd.active_profile_name();
         let on_drafts_changed = self.callbacks.on_drafts_changed.clone();
         let queue_default = self.ui_settings.queue_notes_by_default();
@@ -48,6 +55,8 @@ impl DictionaryPopupView {
                 let profile_for_bg = profile.clone();
                 let anki_cache_bg = anki_cache.clone();
                 let session_mined_bg = session_mined.clone();
+                let stats_bg = stats.clone();
+                let deck_bg = deck_name.clone();
                 let scope_bg = cache_scope.clone();
 
                 let (ok_kind, status, added_to_anki, drafted, session_count) = cx
@@ -233,6 +242,29 @@ impl DictionaryPopupView {
                                     (&anki_cache_bg, &scope_bg)
                                 {
                                     cache.insert_term(scope, &primary_for_bg);
+                                }
+                            }
+                            if track_mining {
+                                if let Some(stats) = &stats_bg {
+                                    let action = match kind {
+                                        SessionMineKind::AnkiAdd => crate::stats::MineAction::AnkiAdd,
+                                        SessionMineKind::AnkiDuplicate => {
+                                            crate::stats::MineAction::AnkiDuplicate
+                                        }
+                                        SessionMineKind::DraftSave => {
+                                            crate::stats::MineAction::DraftCreate
+                                        }
+                                    };
+                                    stats.record_mine(crate::stats::MineEventInput {
+                                        ts: crate::stats::unix_now_secs(),
+                                        profile: profile_for_bg.clone(),
+                                        term: primary_for_bg.clone(),
+                                        reading: primary_reading_bg.clone(),
+                                        action,
+                                        source: crate::stats::LookupSource::Popup,
+                                        deck: deck_bg.clone(),
+                                        freq_rank,
+                                    });
                                 }
                             }
                             session_mined_bg

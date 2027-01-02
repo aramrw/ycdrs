@@ -30,6 +30,7 @@ use crate::FastHashSet;
 use crate::anki_cache::{SharedAnkiTermCache, SharedSessionMinedTerms};
 use crate::drafts::PendingNotesDb;
 use crate::history::SharedRecentLookups;
+use crate::stats::{HeatmapMetric, LookupSource, SharedStats, lookup_event_from_outcome};
 use crate::hover_popup::{
     HoverPopupOverlay, HoverScanConfig, HoverScanTracker, ScanAction, lookup_hover_hit,
 };
@@ -41,6 +42,7 @@ use crate::toast::push_toast;
 use crate::ui_config::{ResolvedPopupSurface, SharedUiSettings};
 
 use header::render_header;
+pub(crate) use home::heatmap_color;
 use home::render_home_dashboard;
 use segments::render_segments_bar;
 
@@ -49,6 +51,8 @@ use segments::render_segments_bar;
 pub enum SearchViewEvent {
     DraftsChanged,
     ProfileChanged,
+    OpenStats,
+    OpenStatsDay(String),
 }
 
 /// Monokakido-inspired standalone dictionary search & sentence reader view.
@@ -68,6 +72,11 @@ pub struct SearchView {
     search_gen: u64,
     anki_check_gen: u64,
     search_task: Option<Task<()>>,
+    lookup_settle_task: Option<Task<()>>,
+    pub(super) pending_lookup_source: LookupSource,
+    pub(super) heatmap_metric: HeatmapMetric,
+    pub(super) stats_loading_profile: Option<String>,
+    pub(super) stats_last_revision: u64,
     hover_popups_override: Option<bool>,
     hover_overlay: Entity<HoverPopupOverlay>,
     floating_popup: PopupController,
@@ -179,6 +188,11 @@ impl SearchView {
             search_gen: 0,
             anki_check_gen: 0,
             search_task: None,
+            lookup_settle_task: None,
+            pending_lookup_source: LookupSource::Search,
+            heatmap_metric: HeatmapMetric::Activity,
+            stats_loading_profile: None,
+            stats_last_revision: u64::MAX,
             hover_popups_override: None,
             hover_overlay,
             floating_popup: PopupController::new(),
@@ -644,11 +658,125 @@ impl SearchView {
         self.queue_search(query, true, cx);
     }
 
+    fn record_intentional_lookup(
+        &self,
+        outcome: &LookupOutcome,
+        source: LookupSource,
+        cx: &mut Context<Self>,
+    ) {
+        if outcome.entries.is_empty() {
+            return;
+        }
+        if let Some(hist) = cx.try_global::<SharedRecentLookups>() {
+            hist.record_outcome(&self.active_profile, outcome);
+        }
+        let track_lookups = self
+            .ui_settings
+            .as_ref()
+            .or_else(|| cx.try_global::<SharedUiSettings>())
+            .is_none_or(|s| s.stats().is_lookup_tracking_active());
+        if !track_lookups {
+            return;
+        }
+        let Some(stats) = cx.try_global::<SharedStats>() else {
+            return;
+        };
+        let primary_term = outcome
+            .entries
+            .first()
+            .and_then(|e| e.headwords.first())
+            .map(|hw| hw.term.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if !outcome.matched_text.trim().is_empty() {
+                    outcome.matched_text.trim()
+                } else {
+                    outcome.query.trim()
+                }
+            });
+        let anki_meta = cx
+            .try_global::<SharedAnkiTermCache>()
+            .and_then(|c| c.term_meta_for_active_profile(&self.ycd, primary_term));
+        let in_drafts = self
+            .drafts_db
+            .as_ref()
+            .or_else(|| cx.try_global::<PendingNotesDb>())
+            .is_some_and(|db| {
+                db.drafted_terms_for_profile(&self.active_profile)
+                    .contains(&primary_term.to_lowercase())
+            });
+        if let Some(ev) = lookup_event_from_outcome(
+            outcome,
+            &self.active_profile,
+            &self.lang_label,
+            source,
+            anki_meta,
+            in_drafts,
+        ) {
+            stats.record_lookup(ev);
+        }
+    }
+
+    pub(super) fn trigger_home_stats_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(stats) = cx.try_global::<SharedStats>().cloned() else {
+            return;
+        };
+        let profile = self.active_profile.clone();
+        self.stats_loading_profile = Some(profile.clone());
+        let anki_terms = cx
+            .try_global::<SharedAnkiTermCache>()
+            .map(|c| c.terms_for_active_profile(&self.ycd))
+            .unwrap_or_else(|| std::sync::Arc::new(FastHashSet::new()));
+        let drafted_terms = self.drafted_terms_for_active_profile();
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let stats_bg = stats.clone();
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move {
+                        stats_bg.refresh_home_summary_blocking(&profile, anki_terms, drafted_terms)
+                    })
+                    .await;
+                let _ = this.update(&mut cx, |this, cx| {
+                    this.stats_loading_profile = None;
+                    this.stats_last_revision = stats.revision();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn ensure_home_stats_fresh(&mut self, cx: &mut Context<Self>) {
+        let stats_cfg = self
+            .ui_settings
+            .as_ref()
+            .or_else(|| cx.try_global::<SharedUiSettings>())
+            .map(SharedUiSettings::stats)
+            .unwrap_or_default();
+        if !stats_cfg.enabled || !stats_cfg.show_home_stats {
+            return;
+        }
+        let Some((has_cached, current_rev)) = cx
+            .try_global::<SharedStats>()
+            .map(|s| (s.cached_home_summary(&self.active_profile).is_some(), s.revision()))
+        else {
+            return;
+        };
+        let needs_refresh = !has_cached || self.stats_last_revision != current_rev;
+        if needs_refresh && self.stats_loading_profile.as_deref() != Some(self.active_profile.as_str()) {
+            self.trigger_home_stats_refresh(cx);
+        }
+    }
+
     fn queue_search(&mut self, query: String, immediate: bool, cx: &mut Context<Self>) {
         self.dismiss_hover_popups(cx);
         self.search_task.take();
+        self.lookup_settle_task.take();
         self.search_gen = self.search_gen.wrapping_add(1);
         let gen = self.search_gen;
+        let pending_source = std::mem::replace(&mut self.pending_lookup_source, LookupSource::Search);
 
         if query.trim().is_empty() {
             self.segments.clear();
@@ -689,10 +817,34 @@ impl SearchView {
                         if this.active_segment_idx == Some(0) {
                             focused.parsed_doms = outcome.parsed_doms;
                         }
-                        if !focused.entries.is_empty() {
-                            if let Some(hist) = cx.try_global::<SharedRecentLookups>() {
-                                hist.record_outcome(&this.active_profile, &focused);
-                            }
+                        let matched_segments = this
+                            .segments
+                            .iter()
+                            .filter(|seg| !seg.entries.is_empty())
+                            .count();
+                        // Single-word input auto-logs once typing settles (700ms);
+                        // multi-word/sentence pastes never auto-log word #1.
+                        if matched_segments == 1 && !focused.entries.is_empty() {
+                            let focused_for_settle = focused.clone();
+                            this.lookup_settle_task = Some(cx.spawn(
+                                move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                                    let mut cx = cx.clone();
+                                    async move {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(700))
+                                            .await;
+                                        let _ = this.update(&mut cx, |this, cx| {
+                                            if this.search_gen == gen {
+                                                this.record_intentional_lookup(
+                                                    &focused_for_settle,
+                                                    pending_source,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }
+                                },
+                            ));
                         }
                         this.check_anki_existence_for_outcome(&focused, cx);
                         this.results_view.update(cx, |v, cx| {
@@ -738,6 +890,7 @@ impl SearchView {
         }
         let seg_text = seg.text.clone();
         let seg_entries = seg.entries.clone();
+        self.lookup_settle_task.take();
         self.dismiss_hover_popups(cx);
         self.active_segment_idx = Some(idx);
         let sentence = self.input_state.read(cx).value().to_string();
@@ -749,6 +902,7 @@ impl SearchView {
             segments: self.segments.clone(),
             parsed_doms: None,
         };
+        self.record_intentional_lookup(&outcome, LookupSource::Search, cx);
         self.check_anki_existence_for_outcome(&outcome, cx);
         self.results_view.update(cx, |v, cx| {
             v.set_root_result(outcome, Some(sentence), cx);
@@ -768,6 +922,7 @@ impl SearchView {
                     .await;
                 if let Ok(outcome) = res {
                     let _ = this.update(&mut cx, |this, cx| {
+                        this.record_intentional_lookup(&outcome, LookupSource::Search, cx);
                         this.check_anki_existence_for_outcome(&outcome, cx);
                         this.results_view
                             .update(cx, |v, cx| v.push_recursive_result(outcome, cx));
@@ -786,6 +941,9 @@ impl Render for SearchView {
         let has_query = !self.input_state.read(cx).value().trim().is_empty();
         if !has_query {
             self.sync_clipboard(cx);
+            if self.segments.is_empty() {
+                self.ensure_home_stats_fresh(cx);
+            }
         }
         let header = render_header(self, cx);
         let mut search_bar = h_flex()

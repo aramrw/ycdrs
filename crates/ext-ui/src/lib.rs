@@ -10,6 +10,7 @@ pub mod icons;
 pub mod platform;
 pub mod popup_bounds;
 pub mod scan_text;
+pub mod theme;
 
 pub use anki_term_search::{
     AnkiNoteMatch, AnkiNoteSearchFn, AnkiTermInputStyle, AnkiTermSearchEvent, AnkiTermSearchInput,
@@ -20,14 +21,6 @@ pub use icons::resolve_icon_name;
 pub use platform::activate_app;
 pub use popup_bounds::{popup_bounds_for_anchor, popup_bounds_for_anchor_below};
 pub use scan_text::{ActiveScanHighlight, OnScanHover, ScanHoverHit, ScanText};
-
-/// Applies `mode` and enforces sharp 0px corners across all GPUI Component
-/// surfaces, buttons, inputs, tags, and switch tracks/thumbs.
-pub fn apply_sharp_theme(mode: gpui_kit::component::ThemeMode, cx: &mut gpui_kit::App) {
-    gpui_kit::component::Theme::change(mode, None, cx);
-    gpui_kit::component::Theme::update(cx, |theme| {
-        theme.radius = gpui_kit::px(0.0);
-        theme.radius_lg = gpui_kit::px(0.0);
-        theme.window_radius = gpui_kit::px(0.0);
-    });
-}
+pub use theme::{
+    AppTheme, active_app_theme, apply_app_theme, apply_saved_app_theme, apply_sharp_theme,
+};

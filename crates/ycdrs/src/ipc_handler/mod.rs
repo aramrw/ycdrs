@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use tokio::sync::mpsc as async_mpsc;
 use ycdrs_ui::{
-    LookupOutcome, PendingNotesDb, SharedLastMinedTarget, SharedRecentLookups,
-    SharedSessionMinedTerms, SharedUiActionRegistry, SharedUiSettings, SharedYomichan,
-    lookup_at_byte_offset, lookup_text,
+    CustomEventInput, LookupOutcome, PendingNotesDb, SharedLastMinedTarget, SharedRecentLookups,
+    SharedSessionMinedTerms, SharedStats, SharedUiActionRegistry, SharedUiSettings, SharedYomichan,
+    lookup_at_byte_offset, lookup_text, unix_now_secs,
 };
 use ycdrs_ipc::{IpcRequest, IpcResponse, PopupAnchor, SelectedEntrySnapshot};
 
@@ -55,6 +55,7 @@ pub(crate) struct IpcContext {
     pub last_mined: SharedLastMinedTarget,
     pub session_mined: SharedSessionMinedTerms,
     pub recent_lookups: SharedRecentLookups,
+    pub stats: SharedStats,
     pub ui_actions: SharedUiActionRegistry,
     pub ui_tx: async_mpsc::UnboundedSender<HostUiEvent>,
     pub popup_active: Arc<AtomicBool>,
@@ -110,10 +111,6 @@ impl IpcContext {
                     resolve_offset_lookup(&self.ycd, &text, byte_offset);
 
                 if !search_query.is_empty() {
-                    if !outcome.entries.is_empty() {
-                        let profile = self.ycd.active_profile_name();
-                        self.recent_lookups.record_outcome(&profile, &outcome);
-                    }
                     let _ = self.ui_tx.send(HostUiEvent::HoverPopupOrSearch {
                         query: search_query,
                         outcome,
@@ -158,10 +155,6 @@ impl IpcContext {
                         },
                     };
 
-                if !outcome.entries.is_empty() {
-                    let profile = self.ycd.active_profile_name();
-                    self.recent_lookups.record_outcome(&profile, &outcome);
-                }
                 let _ = self.ui_tx.send(HostUiEvent::ShowPopup {
                     outcome,
                     sentence: effective_sentence,
@@ -276,6 +269,33 @@ impl IpcContext {
                     let _ = self.ui_tx.send(HostUiEvent::UiActionsChanged);
                 }
                 IpcResponse::PopupUpdated { updated }
+            }
+            IpcRequest::RecordStatEvent {
+                extension_id,
+                event_type,
+                subject,
+                profile,
+                value_num,
+                meta_json,
+            } => {
+                if self.ui_settings.stats().is_custom_events_active() {
+                    let profile = profile
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| self.ycd.active_profile_name());
+                    self.stats.record_custom_event(CustomEventInput {
+                        ts: unix_now_secs(),
+                        profile,
+                        extension_id,
+                        event_type,
+                        subject,
+                        value_num,
+                        meta_json,
+                    });
+                }
+                IpcResponse::Ok
             }
         }
     }

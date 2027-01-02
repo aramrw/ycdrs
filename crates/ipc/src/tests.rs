@@ -121,6 +121,17 @@ fn tcp_ipc_roundtrip_and_invalid_json() {
             id: note_id,
             term: draft.term,
         },
+        IpcRequest::RecordStatEvent {
+            extension_id,
+            event_type,
+            subject,
+            ..
+        } => {
+            assert!(!extension_id.is_empty());
+            assert!(!event_type.is_empty());
+            assert_eq!(subject.as_deref(), Some("Episode 01"));
+            IpcResponse::Ok
+        }
     });
 
     let server = IpcServer::start("127.0.0.1:0", handler).expect("bind localhost:0");
@@ -211,6 +222,16 @@ fn tcp_ipc_roundtrip_and_invalid_json() {
     );
 
     client.open_search("食べる").expect("open search");
+    client
+        .record_stat_event(
+            "mpv",
+            "watch_seconds",
+            Some("Episode 01".to_string()),
+            Some("Japanese".to_string()),
+            Some(120.5),
+            Some(r#"{"title":"ep1"}"#.to_string()),
+        )
+        .expect("record_stat_event");
     client
         .open_search_background("ご飯")
         .expect("open search background");
